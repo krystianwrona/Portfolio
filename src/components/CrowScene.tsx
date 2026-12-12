@@ -1,273 +1,273 @@
 "use client";
 
-import { Component, useRef, useEffect, useMemo, useState, Suspense, type ReactNode } from "react";
-import { Canvas, useFrame, useThree } from "@react-three/fiber";
-import { useTexture } from "@react-three/drei";
+import { Component, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Canvas, useFrame, useLoader, useThree } from "@react-three/fiber";
 import * as THREE from "three";
+
+/* ─── The bird ───────────────────────────────────────────────────────────────
+   A real 3D raven made of particles. The points and their normals come from a
+   museum scan (CC0, see scripts/make_crow_points.py, which builds
+   public/crow-3d.bin); the shader decides which of them are drawn, so the bird
+   shades itself again whenever it turns. It can be dragged round, its head
+   follows the cursor, and scrolling blows it apart exactly as the flat bird
+   before it did. */
 
 /* ─── GLSL ───────────────────────────────────────────────────────────────── */
 
-const vertexShader = /* glsl */ `
-  varying float vAlpha;
-  uniform float uTime;
-  uniform float uScroll;
-  uniform float uHover;
-  uniform float uAssembly;
-  uniform float uReduced;
-  uniform float uPixelRatio;
-  uniform float uPointBase;
-  uniform vec2 uMouseWorld;
-  uniform sampler2D uTexture;
-  uniform float uHeadRotationY;
-  uniform vec3 uNeckPivot;
-  attribute float aIsHead;
+// The head turns as one piece round a pivot on the neck. The neck bends by a
+// share of the angle (not a blend of two positions, which squashed it).
+const HEAD_GLSL = /* glsl */ `
+  uniform vec3 uHeadAxis;
+  uniform float uHeadAngle;
+  uniform vec3 uPivot;
+  uniform vec3 uSpine;
+  float headWeight(vec3 p) { return smoothstep(-0.05, 0.07, dot(p - uPivot, uSpine)); }
+  vec3 turn(vec3 v, float a) {
+    float c = cos(a), s = sin(a);
+    return v * c + cross(uHeadAxis, v) * s + uHeadAxis * dot(uHeadAxis, v) * (1.0 - c);
+  }
+  vec3 headMove(vec3 p, float w) { return turn(p - uPivot, uHeadAngle * w) + uPivot; }
+  vec3 headTurn(vec3 n, float w) { return turn(n, uHeadAngle * w); }
+`;
 
-  float hash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+const vertexShader = /* glsl */ `
+  ${HEAD_GLSL}
+  uniform float uTime, uAssembly, uSize, uMotion, uHover, uKeep, uCloud, uScroll;
+  uniform vec3 uLight, uRayO, uRayD, uHeadC, uBeak;
+  uniform vec2 uMesh, uPerchY;
+  attribute float aTone, aKind;
+  attribute vec4 aSeed;
+  varying float vAlpha;
 
   void main() {
-    vec4 tex = texture2D(uTexture, uv);
-    float lum = dot(tex.rgb, vec3(0.299, 0.587, 0.114));
-    if (lum > 0.45) {
-      gl_Position = vec4(9999.0, 9999.0, 9999.0, 1.0);
-      gl_PointSize = 0.0;
-      vAlpha = 0.0;
-      return;
+    float w = headWeight(position);
+    vec3 p = headMove(position, w), n = headTurn(normal, w);
+    float alpha = 1.0;
+
+    // Feathers at the tail let go and drift back (held still, mid-drift, when
+    // uTime stops under reduced motion)
+    float tail = smoothstep(-0.13, -0.41, position.x);
+    if (aSeed.y < 0.55 * tail) {
+      float ph = fract(aSeed.z + uTime * (0.035 + 0.03 * aSeed.w));
+      p += vec3(-1.0, 0.22 * (aSeed.w - 0.35), 0.5 * (aSeed.z - 0.5)) * ph * (0.16 + 0.3 * aSeed.x) * tail;
+      p.y += 0.012 * sin(ph * 9.0 + aSeed.x * 30.0) * tail;
+      alpha *= (1.0 - ph) * smoothstep(0.0, 0.08, ph);
     }
-    vec3 pos = position;
 
-    // Head rotation — smooth blend controlled by aIsHead weight
-    vec3 rel = pos - uNeckPivot;
-    float cosA = cos(uHeadRotationY);
-    float sinA = sin(uHeadRotationY);
-    vec3 rotated = vec3(
-      rel.x * cosA - rel.z * sinA,
-      rel.y,
-      rel.x * sinA + rel.z * cosA
-    );
-    pos = mix(pos, rotated + uNeckPivot, aIsHead);
+    // Idle micro-motion: the flat bird's own amounts, as shares of the mesh width
+    // (frozen when uTime stops under reduced motion)
+    float jit = 2.0 + aSeed.x * 2.0;
+    p += vec3(
+      sin(uTime * jit + aSeed.x * 100.0) * 0.003,
+      cos(uTime * jit * 0.8 + aSeed.x * 100.0) * 0.003,
+      sin(uTime * jit * 1.2 + aSeed.x * 100.0) * 0.005
+    ) * uMesh.x;
 
-    float rnd  = hash(uv);
-    float rndB = hash(uv * 7.31);
-    float rndC = hash(uv * 3.77);
-    float live = 1.0 - uReduced;
+    // Cursor repel: the flat bird's formula with half its reach (0.09 of the
+    // mesh width, not 0.18): this bird is larger on screen, so the same share
+    // cleared a circle a third of the viewport wide
+    vec3 rel = p - uRayO;
+    vec3 perp = rel - dot(rel, uRayD) * uRayD;
+    float push = smoothstep(0.09, 0.0, length(perp) / uMesh.x) * uHover;
+    p += (normalize(perp + 1e-4) * 0.015 - uRayD * 0.0075) * push * uMesh.x;
 
-    // Idle micro-motion (frozen when uTime stops under reduced motion)
-    float speed = 2.0 + rnd * 2.0;
-    pos.x += sin(uTime * speed + rnd * 100.0) * 0.003;
-    pos.y += cos(uTime * speed * 0.8 + rnd * 100.0) * 0.003;
-    pos.z += sin(uTime * speed * 1.2 + rnd * 100.0) * 0.005;
+    // Assembly: particles fly in from a loose cloud
+    float k = clamp(uAssembly * 1.6 - aSeed.z * 0.6, 0.0, 1.0);
+    k = 1.0 - pow(1.0 - k, 3.0);
+    vec3 from = p + normalize(aSeed.xyz - 0.5) * (0.12 + 0.42 * aSeed.w);
+    p = mix(from, p, k);
+    alpha *= smoothstep(0.0, 0.35, k);
 
-    // Cursor proximity repel
-    vec2 toMouse = pos.xy - uMouseWorld;
-    float dist = length(toMouse);
-    float force = smoothstep(0.18, 0.0, dist) * uHover;
-    vec2 dir = normalize(toMouse + 0.0001);
-    pos.xy += dir * force * 0.015;
-    pos.z += force * 0.03;
+    vec4 wp = modelMatrix * vec4(p, 1.0);
+    vec3 nW = normalize(mat3(modelMatrix) * n);
+    float facing = dot(nW, normalize(cameraPosition - wp.xyz));
 
-    // Assembly — staggered center-out flight with easeOutBack overshoot and
-    // a slight curl so dots arc into place instead of travelling straight
-    float order = clamp(rndC * 0.55 + distance(uv, vec2(0.5, 0.42)) * 0.9, 0.0, 1.0);
-    float t = clamp(uAssembly * 1.6 - order * 0.6, 0.0, 1.0);
-    float b = t - 1.0;
-    float ease = 1.0 + 2.70158 * b * b * b + 1.70158 * b * b;
-    float th = rnd * 6.2831;
-    float ph = rndB * 3.1415;
-    vec3 scatterDir = vec3(sin(ph) * cos(th), sin(ph) * sin(th), cos(ph) * 0.6);
-    vec3 off = scatterDir * (0.3 + rndC * 0.75) * (1.0 - ease);
-    float ang = (1.0 - ease) * (rnd - 0.5) * 2.4;
-    float ca = cos(ang);
-    float sa = sin(ang);
-    off.xy = mat2(ca, -sa, sa, ca) * off.xy;
-    pos += off;
+    // Stipple shading: fewer dots where the light falls, more in shadow, in the
+    // texture's creases and along the outline. uKeep is solved once so that the
+    // number of dots on screen is the one the design calls for.
+    float shade = 1.0 - (dot(nW, uLight) * 0.5 + 0.5);
+    float density = 0.27 + 0.74 * pow(shade, 1.15) + 0.45 * pow(1.0 - aTone, 2.0) + 0.55 * pow(1.0 - abs(facing), 4.0);
+    density += 0.3 * smoothstep(0.035, 0.07, dot(position - uHeadC, uBeak)); // the beak stays solid
+    float isPerch = step(1.5, aKind);
+    density *= uKeep * mix(1.0, 0.9 * smoothstep(uPerchY.x, uPerchY.y, position.y), isPerch); // the perch fades out downwards
 
-    // Scroll explode (skipped under reduced motion — alpha fade only)
-    float scrollEase = uScroll * uScroll * 2.5;
-    vec3 explodeDir = normalize(vec3(pos.xy, (rnd - 0.5) * 0.5));
-    pos += explodeDir * scrollEase * 45.0 * live;
+    // Scroll explode, the flat bird's formula: every dot flies straight out
+    // from the bird's centre by the same distance (skipped under reduced motion)
+    float boom = uScroll * uScroll * 2.5 * 45.0 * uMotion;
+    float cloud = smoothstep(0.0, 0.06, boom);
+    float on = smoothstep(density, density - 0.07, aSeed.x) * mix(smoothstep(-0.06, 0.14, facing), 1.0, cloud);
+    float loose = max(1.0 - k, step(aSeed.y, 0.55 * tail)); // particles off the surface always show
+    on = mix(on, 1.0, clamp(loose * 3.0, 0.0, 1.0) * step(aSeed.x, uCloud * 1.6) * (1.0 - isPerch));
+    on = mix(on, step(aSeed.x, uCloud), cloud); // as a cloud, the same number of dots again
 
-    vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
-    gl_PointSize = uPointBase * uPixelRatio * (5.0 / -mvPosition.z);
-    gl_Position = projectionMatrix * mvPosition;
+    vec4 mv = viewMatrix * wp;
+    vec3 centre = (viewMatrix * modelMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+    vec3 outward = normalize(vec3((mv.xy - centre.xy) / uMesh, (aSeed.x - 0.5) * 0.5));
+    mv.xyz += outward * vec3(uMesh, uMesh.x * 0.25) * boom;
+    gl_Position = projectionMatrix * mv;
 
-    vAlpha = smoothstep(0.0, 0.35, t);
+    float size = uSize * on;
+    vAlpha = alpha * min(size, 1.0) * clamp(1.0 - uScroll * 1.5, 0.0, 1.0);
+    gl_PointSize = max(size, 1.0);
+    if (size < 0.15 || vAlpha < 0.02) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
   }
 `;
 
 const fragmentShader = /* glsl */ `
-  uniform float uScroll;
   varying float vAlpha;
   void main() {
-    vec2 coord = gl_PointCoord - 0.5;
-    float edge = smoothstep(0.5, 0.34, length(coord));
-    if (edge < 0.01) discard;
-    float alpha = clamp(1.0 - uScroll * 1.5, 0.0, 1.0) * vAlpha * edge;
+    float edge = smoothstep(0.5, 0.34, length(gl_PointCoord - 0.5));
+    float alpha = edge * vAlpha;
+    if (alpha < 0.01) discard;
     gl_FragColor = vec4(0.067, 0.067, 0.067, alpha);
   }
 `;
 
-/* ─── R3F POINTS ─────────────────────────────────────────────────────────── */
+// The occluder: the bird's own surface, drawn to the depth buffer only, so the
+// particles on its far side stay hidden. It moves its head with the particles.
+const occluderVertexShader = /* glsl */ `
+  ${HEAD_GLSL}
+  uniform float uAssembly, uScroll, uMotion;
+  void main() {
+    float w = headWeight(position);
+    vec3 p = headMove(position, w) - headTurn(normal, w) * 0.004; // sits just under the surface
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
+    // No body while the bird is still a cloud, on the way in or on the way out
+    if (uAssembly < 0.75 || uScroll * uMotion > 0.004) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+  }
+`;
+const occluderFragmentShader = /* glsl */ `void main() { gl_FragColor = vec4(0.0); }`;
 
-// ── Head segmentation constants (tune these after visual inspection) ──────────
-// HEAD_Y_THRESHOLD: local Y above which particles are "head" (range -0.5..0.5)
-const HEAD_Y_THRESHOLD = 0.18;
-// Blend zone half-width — smoothstep transition (0 = hard cutoff)
-const HEAD_Y_BLEND = 0.05;
-// Neck pivot in local object space — rotation center
-const NECK_PIVOT_Y = 0.12;
+/* ─── DATA ───────────────────────────────────────────────────────────────── */
 
-// Texture aspect — the point plane is twice as wide as it is tall
-const MESH_ASPECT = 2;
-// Free space left on each side of the cell when the mesh is fitted into it
-const CELL_PADDING = 0.08;
-// The crow texture's sparse trailing particles extend further left than the
-// dense body extends right, so the dense mass sits inherently right of the
-// mesh's own geometric centre — by a fraction of meshW that stays constant
-// (measured via alpha-weighted pixel centroid), not a fixed world-unit amount.
-// Shifting by that fraction puts the body, not the plane, in the cell's middle.
-// Used only by the contain fallback now: both real fits measure the dense box
-// itself, which gives the same answer without a constant to keep in sync.
-const MASS_BIAS = 0.1336;
+type CrowData = {
+  count: number;
+  pos: Float32Array;
+  nrm: Float32Array;
+  tone: Float32Array;
+  kind: Float32Array;
+  seed: Float32Array;
+  occPos: Float32Array;
+  occIdx: Uint16Array;
+  width: number;
+  height: number;
+  spine: THREE.Vector3;
+  pivot: THREE.Vector3;
+  headCentre: THREE.Vector3;
+  beak: THREE.Vector3;
+  perchY: THREE.Vector2;
+};
 
-// ── Dense-body measurement ───────────────────────────────────────────────────
-// A contain fit keeps the whole cloud inside the cell, sparse tail and all. In
-// a width-limited cell that is expensive: the tail alone occupies the left
-// quarter of the texture, and paying for it plus CELL_PADDING plus the
-// 2 x MASS_BIAS centring budget leaves the bird itself at ~60% of the width it
-// could have. Both layouts fit and aim the dense body instead, and let the
-// tail run off the cell's left edge where it has to — the cell clips it.
-//
-// DENSE_THRESHOLD is a fraction of the peak column density: the dense body's
-// left edge is the first column carrying at least that much ink. The texture
-// has a plateau there (0.12 -> 0.2667 of the width, 0.15 -> 0.2678) and jumps
-// to 0.3356 at 0.18, which is the wing — 0.15 is the last value before the cut
-// stops being tail, and it drops 1.65% of the mass. The other three edges are
-// the ink extent rather than the threshold: the tail is a horizontal feature,
-// and a box that excluded low-density columns on the right would push the beak
-// out of the cell, where the crow cell's overflow would clip it.
-const DENSE_THRESHOLD = 0.15;
-// A column or row holding less than this share of the peak is a stray speck
-const INK_FLOOR = 0.02;
-// ── Dense-body fit (stacked layout only) ─────────────────────────────────────
-// Dense body relative to the cell: width is the target, height the ceiling
-const DENSE_W_OF_CELL = 0.88;
-const DENSE_H_MAX_OF_CELL = 0.7;
-// The dense body is centred, but never closer than this to the cell's edge
-const DENSE_MIN_GAP_PX = 16;
+const HEADER_FLOATS = 18;
 
-// ── Row-layout placement (desktop) ───────────────────────────────────────────
-// In the row layout the crow is not centred in its own cell: it is centred on
-// the *viewport*, so the bird reads as the middle of the page rather than the
-// middle of the leftover column. One gap keeps that from pushing it out of the
-// cell: the dense body stays this far inside both cell edges, and that clamp is
-// the only thing that ever moves the bird off the viewport's centre line. The
-// sparse tail runs past the gap and out of the cell entirely, into the text
-// column, where the spill fade in globals.css brings it in — see SPILL_* below.
-// The gap is what guarantees that fade only ever lands on tail: the body's left
-// edge can never come closer to the cell than this, and the fade ends well
-// short of the cell.
-const BODY_MIN_GAP_PX = 48;
+/** Small seeded generator: the per-particle randoms must be the same on every load. */
+function mulberry32(seed: number) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
 
-// ── Spill (column layout) ────────────────────────────────────────────────────
-// The tail is no longer cut at the cell's edge: the canvas covers the whole
-// hero, and the particles run on into the text column, where one ramp fades
-// them in. It starts clear of the copy by this much, which is the whole of the
-// copy's protection — nothing is painted left of the ramp's start, so the box
-// the copy occupies and the space above it are both untouched without a second
-// mask layer to cut a hole and leave its edge showing.
-const COPY_CLEARANCE_PX = 24;
-// How long the fade runs. Long enough that the tail arrives as a gradient
-// rather than at an edge, which is the whole point of not clipping it.
-const SPILL_RUN_PX = 300;
-// ...and it always reaches full ink at least this far inside the cell, so a
-// narrow column cannot leave the ramp still climbing where the body starts.
-const CELL_OVERSHOOT_PX = 80;
-// Stacked, the only thing left of the cell is the page's own margin, and the
-// margin belongs to the page: the tail stops at the cell's edge exactly as the
-// old overflow box stopped it. The ramp collapses to this half-pixel there,
-// which is a cut the edge cannot alias on rather than a fade.
-const STACKED_CUT_PX = 0.5;
-// ── Text-block exclusion (stacked layout) ────────────────────────────────────
-// Stacked, the copy is below the crow rather than beside it, so the ramp — a
-// horizontal one — cannot protect it and the mask cuts a hole around the text
-// block's own box instead: clear by this much on every side, then this much
-// again to fade back to full ink, so the exclusion never reads as an outline.
-const TEXT_CLEARANCE_PX = 48;
-const TEXT_FEATHER_PX = 64;
-// The dense body is this share of the *viewport's* width. Sizing off the
-// viewport rather than off the cell is what keeps the bird growing evenly with
-// the page: the cell is whatever the text column leaves over, and that column's
-// clamp(560px, 30vw, 760px) makes the cell grow at three different rates as the
-// clamp goes fixed -> 30vw -> fixed, which a cell-relative size would inherit.
-const BODY_W_OF_VIEWPORT = 0.4;
+/** Reads public/crow-3d.bin. The layout is documented in scripts/make_crow_points.py. */
+function parseCrow(buffer: ArrayBuffer): CrowData {
+  const view = new DataView(buffer);
+  if (view.getUint32(0, true) !== 0x31575243) throw new Error("crow-3d.bin: unexpected header"); // "CRW1"
+  const count = view.getUint32(4, true);
+  const occVerts = view.getUint32(8, true);
+  const occTris = view.getUint32(12, true);
+  const f = new Float32Array(buffer, 16, HEADER_FLOATS);
+  let off = 16 + HEADER_FLOATS * 4;
+  const block = (bytes: number) => { const at = off; off += bytes + ((4 - (bytes % 4)) % 4); return at; };
+
+  const posI = new Int16Array(buffer, block(count * 6), count * 3);
+  const nrmI = new Int8Array(buffer, block(count * 3), count * 3);
+  const toneI = new Uint8Array(buffer, block(count), count);
+  const kindI = new Uint8Array(buffer, block(count), count);
+  const occI = new Int16Array(buffer, block(occVerts * 6), occVerts * 3);
+  const occIdx = new Uint16Array(buffer, block(occTris * 6), occTris * 3);
+
+  const pos = new Float32Array(count * 3);
+  const nrm = new Float32Array(count * 3);
+  for (let i = 0; i < count * 3; i++) { pos[i] = (posI[i] / 32767) * f[0]; nrm[i] = nrmI[i] / 127; }
+  const tone = new Float32Array(count);
+  const kind = new Float32Array(count);
+  for (let i = 0; i < count; i++) { tone[i] = toneI[i] / 255; kind[i] = kindI[i]; }
+  const occPos = new Float32Array(occVerts * 3);
+  for (let i = 0; i < occVerts * 3; i++) occPos[i] = (occI[i] / 32767) * f[1];
+  const seed = new Float32Array(count * 4);
+  const random = mulberry32(11);
+  for (let i = 0; i < count * 4; i++) seed[i] = random();
+
+  return {
+    count, pos, nrm, tone, kind, seed, occPos, occIdx,
+    width: f[2], height: f[3],
+    spine: new THREE.Vector3(f[4], f[5], f[6]),
+    pivot: new THREE.Vector3(f[7], f[8], f[9]),
+    headCentre: new THREE.Vector3(f[10], f[11], f[12]),
+    beak: new THREE.Vector3(f[13], f[14], f[15]),
+    perchY: new THREE.Vector2(f[16], f[17]),
+  };
+}
+
+/* ─── TUNING ─────────────────────────────────────────────────────────────── */
+
+// Dots on screen in the start view. The flat bird drew 11 991 on desktop and
+// 3 685 on phones; this one carries 40% more ink, by eye.
+const DOTS_DESKTOP = 16787;
+const DOTS_PHONE = 5159;
+// The flat bird's dense body was 0.707 of its mesh width. Its idle, repel and
+// explode amounts are all shares of that width, so the same reference is kept.
+const BODY_OF_MESH = 0.707;
+
+// Start view: beak to the left, head a little towards the viewer
+const HOME_YAW = THREE.MathUtils.degToRad(210);
+const HOME_PITCH = THREE.MathUtils.degToRad(4);
+const PITCH_MIN = -0.35;
+const PITCH_MAX = 0.6;
+// Radians of turn per CSS px of drag
+const DRAG_YAW = 0.006;
+const DRAG_PITCH = 0.003;
+
+// How far the head may turn from its rest pose. Past this the scan's own neck
+// stops looking like a neck.
+const HEAD_MAX_TURN = THREE.MathUtils.degToRad(30);
+// Follow rate, 1/s: settles in about half a second, no jumps
+const HEAD_FOLLOW = 3.2;
+
+// ── Placement ───────────────────────────────────────────────────────────────
+const CAMERA_FOV = 17;
+// Row layout: the bird's share of the hero's width, capped by a share of its
+// height, with its centre this far right of the hero's centre and a little low
+const ROW_W_OF_HERO = 0.62;
+const ROW_H_OF_HERO = 0.76;
+const ROW_SHIFT_X = 0.12;
+const ROW_SHIFT_Y = 0.035;
+// In the start view the body reaches this far either side of the bird's centre,
+// as shares of the model's width (the bird sits at an angle, so it is narrower
+// on screen than it is long)
+const BODY_LEFT_ARM = 0.37;
+const BODY_RIGHT_ARM = 0.38;
+// The head may lean this far over the copy's column, as a share of the model's
+// width: the copy sits at the bottom of its column and the head is at the top.
+// Not on a short hero (the site's own "compact" height), where the copy fills
+// the column and there is no room above it.
+const ROW_COPY_OVERLAP = 0.16;
+const COMPACT_MAX_HEIGHT = 480;
+// Stacked layout: centred in its own grid cell
+const STACKED_W_OF_HERO = 0.92;
+const STACKED_H_OF_CELL = 0.86;
 // The stacked/column split is the hero grid's own condition — the same query,
 // so the crow can never disagree with the layout it is sitting in
 const ROW_LAYOUT_QUERY = "(orientation: landscape) and (min-width: 640px)";
 
-type DenseBox = { x0: number; x1: number; w: number; h: number; cx: number; cy: number };
-
-// Measured once per session — the texture never changes and the result is pure
-// geometry (fractions of the mesh), so it survives remounts and resizes
-let denseBoxCache: DenseBox | null | undefined;
-
-/**
- * Column/row ink profiles of the crow texture, using the shader's own test for
- * what becomes a particle (luminance <= 0.45). Returns the dense body's box as
- * fractions of the mesh — x from the left in UV, y from the bottom — matching
- * the plane's UV space, so the caller maps it straight onto meshW/meshH.
- */
-function measureDenseBox(image: HTMLImageElement): DenseBox | null {
-  if (denseBoxCache !== undefined) return denseBoxCache;
-  try {
-    const W = image.naturalWidth || image.width || 0;
-    const H = image.naturalHeight || image.height || 0;
-    if (!W || !H) return null;
-    const canvas = document.createElement("canvas");
-    canvas.width = W;
-    canvas.height = H;
-    const ctx = canvas.getContext("2d", { willReadFrequently: true });
-    if (!ctx) return null;
-    ctx.drawImage(image, 0, 0);
-    const data = ctx.getImageData(0, 0, W, H).data;
-
-    const STEP = 2; // every other pixel — 4x cheaper, same profile shape
-    const cols = new Float32Array(W);
-    const rows = new Float32Array(H);
-    for (let y = 0; y < H; y += STEP) {
-      for (let x = 0; x < W; x += STEP) {
-        const i = (y * W + x) * 4;
-        const lum = (0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]) / 255;
-        if (lum <= 0.45) { cols[x]++; rows[y]++; }
-      }
-    }
-    let peakCol = 0, peakRow = 0;
-    for (let x = 0; x < W; x++) if (cols[x] > peakCol) peakCol = cols[x];
-    for (let y = 0; y < H; y++) if (rows[y] > peakRow) peakRow = rows[y];
-    if (!peakCol || !peakRow) return null;
-
-    const first = (a: Float32Array, t: number) => { for (let i = 0; i < a.length; i++) if (a[i] >= t) return i; return 0; };
-    const last  = (a: Float32Array, t: number) => { for (let i = a.length - 1; i >= 0; i--) if (a[i] >= t) return i; return a.length - 1; };
-    const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
-
-    const denseLeft = first(cols, peakCol * DENSE_THRESHOLD);
-    const inkRight  = last(cols, peakCol * INK_FLOOR) + STEP;
-    const inkTop    = first(rows, peakRow * INK_FLOOR);
-    const inkBottom = last(rows, peakRow * INK_FLOOR) + STEP;
-
-    const x0 = clamp01(denseLeft / W);
-    const x1 = clamp01(inkRight / W);
-    // The texture is flipped on upload, so image row 0 is the top of the mesh
-    const y0 = clamp01(1 - inkBottom / H);
-    const y1 = clamp01(1 - inkTop / H);
-    if (x1 <= x0 || y1 <= y0) return null;
-
-    denseBoxCache = { x0, x1, w: x1 - x0, h: y1 - y0, cx: (x0 + x1) / 2, cy: (y0 + y1) / 2 };
-    return denseBoxCache;
-  } catch {
-    denseBoxCache = null; // tainted canvas or no 2d context — fall back to contain
-    return null;
-  }
-}
+// Assembly runs this long once started (shader staggers particles within it)
+const ASSEMBLY_DURATION = 2.2;
+// Preloader covers the screen for 1800ms + 500ms fade — on a hard load, hold
+// the assembly until it starts lifting so the flight is actually seen
+const PRELOADER_MS = 1750;
 
 /** Tracks the hero grid's own layout query, so the fit follows the layout. */
 function useRowLayout() {
@@ -284,296 +284,202 @@ function useRowLayout() {
   return isRow;
 }
 
-// Assembly runs this long once started (shader staggers particles within it)
-const ASSEMBLY_DURATION = 2.2;
-// Preloader covers the screen for 1800ms + 500ms fade — on a hard load, hold
-// the assembly until it starts lifting so the flight is actually seen
-const PRELOADER_MS = 1750;
+/* ─── R3F BIRD ───────────────────────────────────────────────────────────── */
 
-function CrowShaderMesh({ cellRef, textRef, scrollRef, mouseRef, isHoveringRef }: {
+function CrowBird({ cellRef, scrollRef, isHoveringRef }: {
   cellRef: { current: HTMLElement | null };
-  textRef: { current: HTMLElement | null };
   scrollRef: { current: number };
-  mouseRef: { current: { x: number; y: number } };
   isHoveringRef: { current: boolean };
 }) {
-  const { viewport, camera, gl, size, invalidate } = useThree();
-  const texture = useTexture("/crow-particles.webp");
-  // eslint-disable-next-line react-hooks/immutability -- Three.js texture setting on a cached loader object (GPU-side config), not React state.
-  texture.colorSpace = THREE.SRGBColorSpace;
+  const { camera, gl, size, invalidate } = useThree();
+  const buffer = useLoader(THREE.FileLoader, "/crow-3d.bin", (loader) => {
+    loader.setResponseType("arraybuffer");
+  }) as ArrayBuffer;
+  const data = useMemo(() => parseCrow(buffer), [buffer]);
 
-  const pointsRef = useRef<THREE.Points>(null);
-  const geometryRef = useRef<THREE.BufferGeometry>(null);
-  const headRotation = useRef(0);
+  const groupRef = useRef<THREE.Group>(null);
   const reducedMotion = useRef(
     typeof window !== "undefined" &&
     window.matchMedia("(prefers-reduced-motion: reduce)").matches
   );
+  // Decided once, like the dot size: a phone gets the phone's dot count
+  const [isPhone] = useState(() => typeof window !== "undefined" && window.innerWidth < 768);
 
-  // Fewer grid segments on small screens — quarter the vertex count on mobile
-  const isMobileViewport = typeof window !== "undefined" && window.innerWidth < 768;
-  const [segments] = useState(() => (isMobileViewport ? 160 : 288));
+  const pointsGeometry = useMemo(() => {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute("position", new THREE.BufferAttribute(data.pos, 3));
+    g.setAttribute("normal", new THREE.BufferAttribute(data.nrm, 3));
+    g.setAttribute("aTone", new THREE.BufferAttribute(data.tone, 1));
+    g.setAttribute("aKind", new THREE.BufferAttribute(data.kind, 1));
+    g.setAttribute("aSeed", new THREE.BufferAttribute(data.seed, 4));
+    // The shader moves particles well outside their resting box
+    g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e4);
+    return g;
+  }, [data]);
 
-  // A cell resize used to re-render this component for free, because the
-  // canvas *was* the cell. It is the section now, and the cell can change size
-  // while the section does not — the language toggle reflows the hero copy, a
-  // late webfont changes its height, and either moves the row boundary the cell
-  // sits on. Watch both boxes and re-run the fit when they move.
-  const [, remeasure] = useState(0);
-  useEffect(() => {
-    const boxes = [cellRef.current, textRef.current].filter((el): el is HTMLElement => !!el);
-    if (!boxes.length) return;
-    const ro = new ResizeObserver(() => remeasure((n) => n + 1));
-    boxes.forEach((el) => ro.observe(el));
-    return () => ro.disconnect();
-  }, [cellRef, textRef]);
+  const occluderGeometry = useMemo(() => {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute("position", new THREE.BufferAttribute(data.occPos, 3));
+    g.setIndex(new THREE.BufferAttribute(data.occIdx, 1));
+    g.computeVertexNormals();
+    g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e4);
+    return g;
+  }, [data]);
 
-  // ── Fit ────────────────────────────────────────────────────────────────────
-  // The canvas covers the whole hero section, so `viewport` describes the
-  // section in world units. The crow is not fitted to it: it is fitted to the
-  // grid cell, exactly as before, and the cell is now an element the canvas
-  // measures rather than the canvas itself. Every budget below is therefore
-  // taken from the cell's rect, and the result is converted into the canvas's
-  // own coordinates at the end by `cellDx`/`cellDy`. There are two ways to fill
-  // the cell, chosen by the same media query the hero grid uses, so the crow
-  // and the layout can never disagree about which one they are in.
-  const isRowLayout = useRowLayout();
-  const dense = measureDenseBox(texture.image as HTMLImageElement);
-  // Both boxes in CSS px, read every render — `size` changes on resize and the
-  // observer above covers the rest, so these are re-read exactly when the
-  // geometry they describe can have moved.
-  const canvasRect = gl.domElement.getBoundingClientRect();
-  const cellRect = cellRef.current?.getBoundingClientRect() ?? canvasRect;
-  const canPlaceInViewport = dense !== null && size.width > 0 && cellRect.width > 0;
+  useEffect(() => () => { pointsGeometry.dispose(); occluderGeometry.dispose(); }, [pointsGeometry, occluderGeometry]);
 
-  // World units per CSS px. Off the section's canvas now, not the cell's — the
-  // scale is the canvas's own, and every px-denominated budget below is
-  // converted through it, so the bird's size on screen is unchanged.
-  const worldPerPx = size.width > 0 ? viewport.width / size.width : 0;
-  // The cell, in world units, and where its centre sits relative to the
-  // canvas's. Everything the fit does is expressed against the cell's centre;
-  // these two carry the answer back to the canvas's centre, which is where the
-  // mesh's position is actually measured from.
-  const cellW = cellRect.width * worldPerPx;
-  const cellH = cellRect.height * worldPerPx;
-  const cellDx = (cellRect.left + cellRect.width / 2 - (canvasRect.left + canvasRect.width / 2)) * worldPerPx;
-  const cellDy = (canvasRect.top + canvasRect.height / 2 - (cellRect.top + cellRect.height / 2)) * worldPerPx;
-
-  let meshW: number;
-  let xOffset: number;
-  let yOffset: number;
-
-  if (!isRowLayout && dense) {
-    // Stacked layout — fit the dense body rather than the cloud. The cell is
-    // wide and short here, so width is the binding constraint and every unit
-    // spent on the sparse tail is a unit the bird does not get. Size the dense
-    // box to DENSE_W_OF_CELL of the width, cap it at DENSE_H_MAX_OF_CELL of the
-    // height, take whichever scale is smaller, and centre that box — not the
-    // plane — in the cell. The tail then hangs off the cell's left edge and
-    // runs on into the page's own margin, where it thins out on its own. No
-    // CELL_PADDING and no MASS_BIAS budget here: both exist to keep the tail
-    // inside, which is no longer the goal.
-    const minGap = DENSE_MIN_GAP_PX * worldPerPx;
-    // Centred at DENSE_W_OF_CELL the gap is already ~6% of the cell, but on a
-    // narrow enough cell 6% is under 16px — then the gap, not the target, sets
-    // the width, so the body's right edge never crowds the cell's edge.
-    const targetW = Math.min(
-      DENSE_W_OF_CELL * cellW,
-      Math.max(0, cellW - 2 * minGap)
-    );
-    const byWidth  = targetW / dense.w;
-    const byHeight = (DENSE_H_MAX_OF_CELL * cellH * MESH_ASPECT) / dense.h;
-    meshW = Math.min(byWidth, byHeight);
-    const meshHeight = meshW / MESH_ASPECT;
-    // Put the dense box's centre on the cell's centre, both axes
-    xOffset = -(dense.cx - 0.5) * meshW + cellDx;
-    yOffset = -(dense.cy - 0.5) * meshHeight + cellDy;
-  } else if (isRowLayout && dense && canPlaceInViewport) {
-    // Row layout — the bird is centred on the *viewport*, not on its cell.
-    // The cell is the hero grid's right-hand column, so its middle sits well
-    // right of the page's middle; centring in it reads as a bird shoved into
-    // the corner. The axis is the dense body's own bbox centre (the same
-    // measurement the stacked fit uses) so the sparse tail, which is a long
-    // horizontal feature, cannot drag the bird off the mark it is aimed at.
-    const halfCell = cellW / 2;
-    const bodyGap = BODY_MIN_GAP_PX * worldPerPx;
-    // documentElement.clientWidth, not innerWidth — getBoundingClientRect and
-    // the layout viewport both exclude a classic scrollbar, innerWidth does not.
-    const clientWidthPx = document.documentElement.clientWidth;
-
-    // Size: the dense body's width, as the smallest of three ceilings. Each one
-    // is non-decreasing in the viewport's width, so their minimum is too — the
-    // bird can never shrink as the page grows.
-    //   - the share of the viewport it is aiming for;
-    //   - the cell's vertical budget, CELL_PADDING free above and below (the
-    //     contain fit's, unchanged), which is flat in width;
-    //   - the width that still leaves the body its own margin at both cell
-    //     edges, so the clamp below always has somewhere to put it. This one
-    //     binds only where the cell is barely wider than the body it has to
-    //     hold — around 1024px, where 40vw is 410px and the cell is 423px.
-    const byViewport = BODY_W_OF_VIEWPORT * clientWidthPx * worldPerPx / dense.w;
-    const byHeight   = cellH * (1 - 2 * CELL_PADDING) * MESH_ASPECT;
-    const byBodyFit  = Math.max(0, cellW - 2 * bodyGap) / dense.w;
-    meshW = Math.min(byViewport, byHeight, byBodyFit);
-
-    // Target, in the cell's own world coordinates: the viewport's centre line.
-    const cellCentrePx = cellRect.left + cellRect.width / 2;
-    const target = (clientWidthPx / 2 - cellCentrePx) * worldPerPx;
-
-    // Placement, as a position for the dense body's centre. Narrow desktops
-    // put the viewport's centre inside — or left of — the text column, where
-    // the body cannot follow it: the clamp then parks the body as far left as
-    // its margin allows, which is as close to the target as it can get.
-    const place = (w: number) => {
-      const leftArm  = (dense.cx - dense.x0) * w;
-      const rightArm = (dense.x1 - dense.cx) * w;
-      return Math.min(
-        Math.max(target, -halfCell + bodyGap + leftArm),
-        halfCell - bodyGap - rightArm
-      );
-    };
-    // The sparse tail runs left past the body's margin and out of the cell
-    // into the text column, where the spill fade brings it in and the exclusion
-    // hole keeps it off the copy. Nothing about the tail is allowed to cost the
-    // body width — the fade is spent on whatever room the clamp happens to
-    // leave, and the clamp answers to the body alone.
-    const bodyCentre = place(meshW);
-
-    // Body centre -> plane centre, and cell coordinates -> canvas ones. The
-    // vertical reference is still the cell, and the axis is the dense box's
-    // centre here too, not the plane's.
-    xOffset = bodyCentre - (dense.cx - 0.5) * meshW + cellDx;
-    yOffset = -(dense.cy - 0.5) * (meshW / MESH_ASPECT) + cellDy;
-  } else {
-    // Contain fit — the fallback when the texture cannot be measured (tainted
-    // canvas, no 2d context) or the cell has not been laid out yet, since it
-    // needs nothing but the aspect ratio. The mesh's whole box goes into the
-    // cell the way object-fit: contain would: the texture's 2:1 aspect
-    // preserved, CELL_PADDING free on every side, no hand-tuned offsets. The
-    // horizontal budget also pays for MASS_BIAS: the mesh is pushed left by
-    // that fraction of its own width so the dense mass — not the plane's
-    // geometric centre — lands in the middle of the cell, which costs an extra
-    // 2 x MASS_BIAS of width before the shifted box is symmetric about it.
-    const availW = cellW * (1 - 2 * CELL_PADDING);
-    const availH = cellH * (1 - 2 * CELL_PADDING);
-    meshW = Math.min(availW / (1 + 2 * MASS_BIAS), availH * MESH_ASPECT);
-    xOffset = -MASS_BIAS * meshW + cellDx;
-    yOffset = cellDy;
-  }
-
-  const meshH = meshW / MESH_ASPECT;
-
-  // ── Mask geometry ──────────────────────────────────────────────────────────
-  // A canvas that spans the section can do two things it must not: start out of
-  // nowhere at the cell's edge, and draw over the copy. Both are answered by
-  // the mask, and both are measured here, in the canvas's own px, off the same
-  // two boxes the fit used. The stylesheet owns the gradients, this owns the
-  // numbers. Nothing here can move the bird — the mask only decides which of
-  // its particles are painted.
-  const cellLeftLocal = cellRect.left - canvasRect.left;
-  const textEl = textRef.current;
-  // offsetLeft/Width, not a rect: the text block animates in on a transform,
-  // and the mask belongs on the box it settles into, not on the one it is
-  // passing through. Measured from the section's padding box, which is exactly
-  // the box the canvas is stretched over.
-  const textRight = textEl ? textEl.offsetLeft + textEl.offsetWidth : null;
-
-  // Where the ramp starts, and where it reaches full ink.
-  let spillStartPx: number;
-  let spillEndPx: number;
-  if (!isRowLayout) {
-    // Stacked: both ends on the cell's left edge. The ramp is a cut and the
-    // page margin stays clear — the framing the old overflow box gave.
-    spillStartPx = cellLeftLocal - STACKED_CUT_PX;
-    spillEndPx = cellLeftLocal;
-  } else if (textRight !== null) {
-    // Column: the ramp begins just clear of the copy and climbs from there, so
-    // the tail dissolves into the column instead of arriving on an edge — and
-    // because nothing at all is painted before it starts, the copy needs no
-    // exclusion box, whose own edge was the thing that showed.
-    spillStartPx = textRight + COPY_CLEARANCE_PX;
-    spillEndPx = Math.max(spillStartPx + SPILL_RUN_PX, cellLeftLocal + CELL_OVERSHOOT_PX);
-  } else {
-    // No copy to measure — paint in full rather than vanish
-    spillStartPx = 0;
-    spillEndPx = 0;
-  }
-
-  // The stacked layout's hole, from the same transform-free box. With no text
-  // block to read, an empty hole off the top-left corner leaves the layer
-  // opaque — the column layout ignores these four entirely.
-  const holeL = textEl ? textEl.offsetLeft - TEXT_CLEARANCE_PX : -9999;
-  const holeR = textEl ? textEl.offsetLeft + textEl.offsetWidth + TEXT_CLEARANCE_PX : -9999;
-  const holeT = textEl ? textEl.offsetTop - TEXT_CLEARANCE_PX : -9999;
-  const holeB = textEl ? textEl.offsetTop + textEl.offsetHeight + TEXT_CLEARANCE_PX : -9999;
-
-  // Publish it to the element that carries the mask. Written from an effect
-  // rather than during render — these are derived from a layout the render has
-  // just measured, and they change only when that measurement does.
-  useEffect(() => {
-    const holder = gl.domElement.closest(".crow-canvas") as HTMLElement | null;
-    if (!holder) return;
-    const px = (v: number) => `${v.toFixed(1)}px`;
-    holder.style.setProperty("--spill-start", px(spillStartPx));
-    holder.style.setProperty("--spill-end", px(spillEndPx));
-    holder.style.setProperty("--hole-l", px(holeL));
-    holder.style.setProperty("--hole-r", px(holeR));
-    holder.style.setProperty("--hole-t", px(holeT));
-    holder.style.setProperty("--hole-b", px(holeB));
-    // The feather rides along so the clearance and the fade that follows it
-    // stay defined next to each other rather than one here and one in the CSS
-    holder.style.setProperty("--hole-feather", px(TEXT_FEATHER_PX));
-  }, [gl, spillStartPx, spillEndPx, holeL, holeR, holeT, holeB]);
-
-  // uPixelRatio scales gl_PointSize so dots stay crisp on retina screens, but
-  // pre-"polish" dots had no DPR scaling at all (flat 2.0 base, same on every
-  // screen). The Canvas's dpr={[1, 2]} clamps virtually every modern phone
-  // (Pixel 10 Pro included) to a pixelRatio of 2, so multiplying the new 2.3
-  // base by that factor made mobile dots up to ~2.3x larger on-screen than
-  // before. Cancel the DPR factor out on mobile so the final rendered size
-  // matches the pre-polish 2.0 base exactly, whatever the clamped ratio is —
-  // desktop keeps the approved dpr-aware crisp sizing untouched.
-  const [pointBase] = useState(() => (isMobileViewport ? 2.0 / gl.getPixelRatio() : 2.3));
-
+  const meshW = data.width / BODY_OF_MESH;
   const uniforms = useMemo(() => ({
-    uTexture:       { value: texture },
-    uTime:          { value: 0 },
-    uScroll:        { value: 0 },
-    uHover:         { value: 0 },
-    uAssembly:      { value: 0 },
-    uReduced:       { value: 0 },
-    uPixelRatio:    { value: 1 },
-    uPointBase:     { value: pointBase },
-    uMouseWorld:    { value: new THREE.Vector2(0, 0) },
-    uHeadRotationY: { value: 0 },
-    uNeckPivot:     { value: new THREE.Vector3(0.0, NECK_PIVOT_Y, 0.0) },
-  }), [texture, pointBase]);
+    uHeadAxis:  { value: new THREE.Vector3(0, 1, 0) },
+    uHeadAngle: { value: 0 },
+    uPivot:     { value: data.pivot.clone() },
+    uSpine:     { value: data.spine.clone() },
+    uHeadC:     { value: data.headCentre.clone() },
+    uBeak:      { value: data.beak.clone() },
+    uPerchY:    { value: data.perchY.clone() },
+    uMesh:      { value: new THREE.Vector2(meshW, meshW / 2) },
+    uLight:     { value: new THREE.Vector3(-0.62, 0.5, 0.6).normalize() },
+    uRayO:      { value: new THREE.Vector3() },
+    uRayD:      { value: new THREE.Vector3(0, 0, -1) },
+    uTime:      { value: 0 },
+    uScroll:    { value: 0 },
+    uHover:     { value: 0 },
+    uAssembly:  { value: 0 },
+    uMotion:    { value: 1 },
+    uSize:      { value: 2.3 },
+    uKeep:      { value: 1 },
+    uCloud:     { value: 0.3 },
+  }), [data, meshW]);
 
   // Track reduced-motion preference live; static users skip assembly entirely
   useEffect(() => {
+    // The flat bird's dots: 2.3 px times the device pixel ratio, a flat 2
+    // device px on phones
     // eslint-disable-next-line react-hooks/immutability -- Shader uniforms are GPU inputs Three.js reads on draw; writing them in place is how they are updated.
-    uniforms.uPixelRatio.value = gl.getPixelRatio();
+    uniforms.uSize.value = isPhone ? 2.0 : 2.3 * gl.getPixelRatio();
     const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
     const apply = () => {
       reducedMotion.current = mq.matches;
-      uniforms.uReduced.value = mq.matches ? 1 : 0;
+      uniforms.uMotion.value = mq.matches ? 0 : 1;
       if (mq.matches) uniforms.uAssembly.value = 1;
       invalidate(); // one frame in the new mode; motion keeps itself going
     };
     apply();
     mq.addEventListener("change", apply);
     return () => mq.removeEventListener("change", apply);
-  }, [gl, uniforms, invalidate]);
+  }, [gl, uniforms, isPhone, invalidate]);
+
+  // ── Fit ────────────────────────────────────────────────────────────────────
+  // The canvas covers the whole hero section. The bird sits at the world's
+  // origin and never moves: the camera is what places it. Row layout aims at
+  // the hero itself (a share of its width, right of centre); stacked centres
+  // the bird in the grid cell above the copy. The cell can change size while
+  // the section does not (the language toggle reflows the hero copy, a late
+  // webfont changes its height), so the cell is watched and the fit re-run.
+  const isRowLayout = useRowLayout();
+  const [fitTick, refit] = useState(0);
+  useEffect(() => {
+    const cell = cellRef.current;
+    if (!cell) return;
+    const ro = new ResizeObserver(() => refit((n) => n + 1));
+    ro.observe(cell);
+    return () => ro.disconnect();
+  }, [cellRef]);
+
+  const matchedDots = useRef(0);
+  useEffect(() => {
+    if (!size.width || !size.height) return;
+    const cam = camera as THREE.PerspectiveCamera;
+    const aspect = size.width / size.height;
+    const tanHalf = Math.tan(THREE.MathUtils.degToRad(CAMERA_FOV / 2));
+    let visibleW: number;
+    let camX: number;
+    let camY: number;
+
+    const canvasRect = gl.domElement.getBoundingClientRect();
+    const cellRect = cellRef.current?.getBoundingClientRect() ?? canvasRect;
+    if (isRowLayout) {
+      visibleW = Math.max(data.width / ROW_W_OF_HERO, (data.height / ROW_H_OF_HERO) * aspect);
+      // The grid cell is the column beside the copy. The body has to fit in the
+      // room from the cell's left edge to the hero's right one, plus the lean
+      // it is allowed over the copy; on a narrow or short hero that, not the
+      // share of the hero above, is what sets the size.
+      const cellLeft = cellRect.left - canvasRect.left;
+      const room = Math.max(1, size.width - cellLeft);
+      const overlap = size.height <= COMPACT_MAX_HEIGHT ? 0 : ROW_COPY_OVERLAP;
+      const maxModelPx = (0.96 * room) / (BODY_LEFT_ARM + BODY_RIGHT_ARM - 0.96 * overlap);
+      visibleW = Math.max(visibleW, (data.width * size.width) / maxModelPx);
+      const modelPx = (data.width / visibleW) * size.width;
+      // Aim right of the hero's centre, then keep the beak off the copy and the body on the page
+      let centrePx = size.width * (0.5 + ROW_SHIFT_X);
+      centrePx = Math.min(centrePx, size.width - BODY_RIGHT_ARM * modelPx);
+      centrePx = Math.max(centrePx, cellLeft - overlap * modelPx + BODY_LEFT_ARM * modelPx);
+      camX = -(centrePx - size.width / 2) * (visibleW / size.width);
+      camY = (visibleW / aspect) * ROW_SHIFT_Y;
+    } else {
+      const cellH = Math.max(1, cellRect.height);
+      visibleW = Math.max(
+        data.width / STACKED_W_OF_HERO,
+        (data.height / STACKED_H_OF_CELL) * aspect * (size.height / cellH)
+      );
+      const worldPerPx = visibleW / size.width;
+      camX = -(cellRect.left + cellRect.width / 2 - (canvasRect.left + canvasRect.width / 2)) * worldPerPx;
+      camY = (cellRect.top + cellRect.height / 2 - (canvasRect.top + canvasRect.height / 2)) * worldPerPx;
+    }
+
+    const distance = visibleW / aspect / (2 * tanHalf);
+    // eslint-disable-next-line react-hooks/immutability -- The R3F camera is a Three.js object that is placed imperatively; moving it is what the fit is for.
+    cam.fov = CAMERA_FOV;
+    cam.near = Math.max(0.1, distance - 6);
+    cam.far = distance + 60;
+    cam.position.set(camX, camY, distance);
+    cam.lookAt(camX, camY, 0);
+    cam.updateProjectionMatrix();
+    cam.updateMatrixWorld();
+
+    // ── Dot count ────────────────────────────────────────────────────────────
+    // Solve, once, for the density factor that puts the wanted number of dots on
+    // screen in the start view: the same test the shader runs, on the CPU.
+    const target = isPhone ? DOTS_PHONE : DOTS_DESKTOP;
+    if (matchedDots.current !== target) {
+      matchedDots.current = target;
+      const e = new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(HOME_PITCH, HOME_YAW, 0, "YXZ")).elements;
+      const L = uniforms.uLight.value;
+      const hc = data.headCentre;
+      const bk = data.beak;
+      const base: number[] = [];
+      const rnd: number[] = [];
+      let birdCount = 0;
+      for (let i = 0; i < data.count; i++) {
+        if (data.kind[i] !== 0) continue;
+        birdCount++;
+        const x = data.pos[i * 3], y = data.pos[i * 3 + 1], z = data.pos[i * 3 + 2];
+        const a = data.nrm[i * 3], b = data.nrm[i * 3 + 1], c = data.nrm[i * 3 + 2];
+        const wx = e[0] * x + e[4] * y + e[8] * z, wy = e[1] * x + e[5] * y + e[9] * z, wz = e[2] * x + e[6] * y + e[10] * z;
+        const nx = e[0] * a + e[4] * b + e[8] * c, ny = e[1] * a + e[5] * b + e[9] * c, nz = e[2] * a + e[6] * b + e[10] * c;
+        const vx = camX - wx, vy = camY - wy, vz = distance - wz;
+        const facing = (nx * vx + ny * vy + nz * vz) / Math.hypot(vx, vy, vz);
+        if (facing < 0.04) continue;
+        const shade = 1 - ((nx * L.x + ny * L.y + nz * L.z) * 0.5 + 0.5);
+        const beak = THREE.MathUtils.smoothstep((x - hc.x) * bk.x + (y - hc.y) * bk.y + (z - hc.z) * bk.z, 0.035, 0.07);
+        base.push(0.27 + 0.74 * Math.pow(shade, 1.15) + 0.45 * Math.pow(1 - data.tone[i], 2) + 0.55 * Math.pow(1 - Math.abs(facing), 4) + 0.3 * beak);
+        rnd.push(data.seed[i * 4]);
+      }
+      const drawn = (keep: number) => { let n = 0; for (let i = 0; i < base.length; i++) if (rnd[i] < base[i] * keep - 0.035) n++; return n; };
+      let lo = 0.02, hi = 4;
+      for (let i = 0; i < 24; i++) { const mid = (lo + hi) / 2; if (drawn(mid) < target) lo = mid; else hi = mid; }
+      // eslint-disable-next-line react-hooks/immutability -- Shader uniforms are GPU inputs Three.js reads on draw; writing them in place is how they are updated.
+      uniforms.uKeep.value = hi;
+      uniforms.uCloud.value = Math.min(1, target / Math.max(1, birdCount));
+    }
+    invalidate();
+  }, [camera, gl, size.width, size.height, isRowLayout, fitTick, cellRef, data, uniforms, isPhone, invalidate]);
 
   // ── Render budget ──────────────────────────────────────────────────────────
   // The Canvas renders on demand. The frame loop below asks for the next frame
   // only while the hero is on screen and something can move: always, while
   // motion is allowed (assembly, idle sway, cursor); under reduced motion only
-  // until uScroll has caught up with the page. Scrolled past the hero, in a
-  // hidden tab, or holding still under reduced motion, nothing is drawn.
-  // uScroll is the whole page's progress, and the particles are fully
-  // transparent from ~0.67 — before this, the loop kept drawing an invisible
-  // cloud at full frame rate for most of the page.
+  // until uScroll has caught up with the page or a drag has come to rest.
   const inViewRef = useRef(true);
   useEffect(() => {
     const canvas = gl.domElement;
@@ -594,62 +500,119 @@ function CrowShaderMesh({ cellRef, textRef, scrollRef, mouseRef, isHoveringRef }
     };
   }, [gl, invalidate]);
 
-  // Compute aIsHead attribute — smoothstep blend around HEAD_Y_THRESHOLD
+  // ── Pointer ────────────────────────────────────────────────────────────────
+  // The canvas is transparent to the pointer (it covers the hero's controls),
+  // so the bird listens elsewhere: the cursor's position on the window, and
+  // drags on its own grid cell, which is the empty box beside the copy. The
+  // bird stays where it is turned to: it never swings back on its own.
+  const pointer = useRef({ x: 0, y: 0 });
+  const turn = useRef({ yaw: HOME_YAW, pitch: HOME_PITCH, addYaw: 0, addPitch: 0, spinYaw: 0, spinPitch: 0, dragging: false, lastX: 0, lastY: 0 });
   useEffect(() => {
-    const geo = geometryRef.current;
-    if (!geo) return;
-    const positions = geo.attributes.position.array as Float32Array;
-    const count = positions.length / 3;
-    const isHead = new Float32Array(count);
-    for (let i = 0; i < count; i++) {
-      const y = positions[i * 3 + 1];
-      const t = Math.max(0, Math.min(1,
-        (y - (HEAD_Y_THRESHOLD - HEAD_Y_BLEND)) / (2 * HEAD_Y_BLEND)
-      ));
-      isHead[i] = t * t * (3 - 2 * t); // smoothstep
-    }
-    geo.setAttribute("aIsHead", new THREE.BufferAttribute(isHead, 1));
-  }, []);
+    const canvas = gl.domElement;
+    const cell = cellRef.current;
+    const t = turn.current;
 
-  const hoverTarget   = useRef(0);
-  const mouseWorld    = useRef(new THREE.Vector2(0, 0));
-  const assemblyDelay = useRef<number | null>(null); // computed on first frame
-  const raycaster   = useMemo(() => new THREE.Raycaster(), []);
-  const zPlane      = useMemo(() => new THREE.Plane(new THREE.Vector3(0, 0, 1), 0), []);
-  const hitVec      = useMemo(() => new THREE.Vector3(), []);
-  const ndcVec      = useMemo(() => new THREE.Vector2(), []);
-
-  // Reset head rotation on tab return to avoid delta spike
-  useEffect(() => {
-    const handleVisibility = () => {
-      if (document.visibilityState === "visible") {
-        headRotation.current = 0;
+    const onMove = (e: PointerEvent) => {
+      const r = canvas.getBoundingClientRect();
+      if (r.width && r.height) {
+        pointer.current.x = ((e.clientX - r.left) / r.width) * 2 - 1;
+        pointer.current.y = -(((e.clientY - r.top) / r.height) * 2 - 1);
+      }
+      if (t.dragging) {
+        const dx = e.clientX - t.lastX, dy = e.clientY - t.lastY;
+        t.lastX = e.clientX; t.lastY = e.clientY;
+        t.addYaw += dx * DRAG_YAW; t.addPitch += dy * DRAG_PITCH;
+        t.spinYaw = dx * DRAG_YAW; t.spinPitch = dy * DRAG_PITCH;
+        invalidate();
       }
     };
-    document.addEventListener("visibilitychange", handleVisibility);
-    return () => document.removeEventListener("visibilitychange", handleVisibility);
-  }, []);
+    const onDown = (e: PointerEvent) => {
+      if (e.button !== 0) return;
+      t.dragging = true; t.lastX = e.clientX; t.lastY = e.clientY; t.spinYaw = 0; t.spinPitch = 0;
+      cell?.setPointerCapture(e.pointerId);
+      if (cell) cell.style.cursor = "grabbing";
+    };
+    const onUp = () => {
+      t.dragging = false;
+      if (cell) cell.style.cursor = "grab";
+      invalidate();
+    };
+
+    window.addEventListener("pointermove", onMove, { passive: true });
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+    if (cell) {
+      cell.addEventListener("pointerdown", onDown);
+      cell.style.cursor = "grab";
+      // A finger moving sideways turns the bird; moving up or down still scrolls the page
+      cell.style.touchAction = "pan-y";
+    }
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      if (cell) {
+        cell.removeEventListener("pointerdown", onDown);
+        cell.style.cursor = "";
+        cell.style.touchAction = "";
+      }
+    };
+  }, [gl, cellRef, invalidate]);
+
+  // ── Frame ──────────────────────────────────────────────────────────────────
+  const assemblyDelay = useRef<number | null>(null); // computed on first frame
+  const scratch = useMemo(() => ({
+    raycaster: new THREE.Raycaster(),
+    ndc: new THREE.Vector2(),
+    inverse: new THREE.Matrix4(),
+    headWorld: new THREE.Vector3(),
+    forward: new THREE.Vector3(),
+    target: new THREE.Vector3(),
+    qNow: new THREE.Quaternion(),
+    qGoal: new THREE.Quaternion(),
+    qFull: new THREE.Quaternion(),
+    qRest: new THREE.Quaternion(),
+  }), []);
 
   useFrame((state, delta) => {
     const dt = Math.min(delta, 0.05); // cap — prevents spike after tab switch
+    const group = groupRef.current;
+    if (!group) return;
+    const u = uniforms;
+    const s = scratch;
+    const t = turn.current;
 
     // eslint-disable-next-line react-hooks/immutability -- Per-frame shader uniform updates inside the R3F frame loop; Three.js reads them on draw.
-    uniforms.uScroll.value += (scrollRef.current - uniforms.uScroll.value) * 0.14;
+    u.uScroll.value += (scrollRef.current - u.uScroll.value) * 0.14;
     // Still easing towards the page's scroll position (see "Render budget").
-    const settling = Math.abs(scrollRef.current - uniforms.uScroll.value) > 0.0005;
-
+    const settling = Math.abs(scrollRef.current - u.uScroll.value) > 0.0005;
     // Skip the draw entirely once the bird has fully exploded/faded on scroll
-    if (pointsRef.current) {
-      pointsRef.current.visible = uniforms.uScroll.value < 0.99;
+    group.visible = u.uScroll.value < 0.99;
+
+    // Turn: what the drag asked for since the last frame, then the spin it was
+    // let go with, dying away
+    t.yaw += t.addYaw;
+    t.pitch += t.addPitch;
+    t.addYaw = 0; t.addPitch = 0;
+    if (!t.dragging) {
+      t.yaw += t.spinYaw;
+      t.pitch += t.spinPitch;
+      t.spinYaw *= 0.94; t.spinPitch *= 0.9;
+      if (Math.abs(t.spinYaw) < 1e-4) t.spinYaw = 0;
+      if (Math.abs(t.spinPitch) < 1e-4) t.spinPitch = 0;
     }
+    t.pitch = THREE.MathUtils.clamp(t.pitch, PITCH_MIN, PITCH_MAX);
+    const turning = t.dragging || t.spinYaw !== 0 || t.spinPitch !== 0;
+    group.rotation.set(t.pitch, t.yaw, 0, "YXZ");
+    group.updateMatrixWorld();
 
     if (reducedMotion.current) {
-      // static assembled state — uniforms frozen
-      if (settling && inViewRef.current) invalidate();
+      // static assembled state: only a drag or the scroll fade asks for frames
+      if ((settling || turning) && inViewRef.current) invalidate();
       return;
     }
 
-    uniforms.uTime.value += dt;
+    u.uTime.value += dt;
 
     if (assemblyDelay.current === null) {
       // On a hard load the preloader still covers the screen — hold the
@@ -658,35 +621,41 @@ function CrowShaderMesh({ cellRef, textRef, scrollRef, mouseRef, isHoveringRef }
     }
     if (assemblyDelay.current > 0) {
       assemblyDelay.current -= dt;
-    } else if (uniforms.uAssembly.value < 1) {
-      uniforms.uAssembly.value = Math.min(1, uniforms.uAssembly.value + dt / ASSEMBLY_DURATION);
+    } else if (u.uAssembly.value < 1) {
+      u.uAssembly.value = Math.min(1, u.uAssembly.value + dt / ASSEMBLY_DURATION);
     }
 
-    hoverTarget.current = isHoveringRef.current ? 1.0 : 0.0;
-    uniforms.uHover.value += (hoverTarget.current - uniforms.uHover.value) * 0.1;
-    ndcVec.set(mouseRef.current.x, mouseRef.current.y);
-    raycaster.setFromCamera(ndcVec, camera);
-    if (raycaster.ray.intersectPlane(zPlane, hitVec)) {
-      // World → mesh-local: undo the mesh's own transform, both axes, so the
-      // repel field stays centred on the body wherever the fit has put it
-      mouseWorld.current.lerp(
-        new THREE.Vector2((hitVec.x - xOffset) / meshW, (hitVec.y - yOffset) / meshH),
-        0.15
-      );
-    }
-    uniforms.uMouseWorld.value.copy(mouseWorld.current);
+    const hovering = isHoveringRef.current && !t.dragging;
+    u.uHover.value += ((hovering ? 1 : 0) - u.uHover.value) * 0.1;
 
-    // Head rotation — idle sway + cursor follow (hover only)
+    // The cursor as a ray in the bird's own space, for the repel
+    s.inverse.copy(group.matrixWorld).invert();
+    s.ndc.set(pointer.current.x, pointer.current.y);
+    s.raycaster.setFromCamera(s.ndc, state.camera);
+    u.uRayO.value.copy(s.raycaster.ray.origin).applyMatrix4(s.inverse);
+    u.uRayD.value.copy(s.raycaster.ray.direction).transformDirection(s.inverse);
+
+    // Head: looks at the cursor while it is over the hero, otherwise takes a
+    // slow look around. The target is a point on a plane a little in front of
+    // the bird, so the head turns towards the viewer as well as sideways.
     const time = state.clock.getElapsedTime();
-    const idle = Math.sin(time * 0.15) * 0.05;
-    let mouseInfluence = 0;
-    if (isHoveringRef.current) {
-      const adjusted = mouseRef.current.x - 0.15;
-      mouseInfluence = adjusted * 0.3;
+    if (!hovering) {
+      s.ndc.set(-0.55 + 0.3 * Math.sin(time * 0.21), 0.1 + 0.28 * Math.sin(time * 0.13 + 1));
+      s.raycaster.setFromCamera(s.ndc, state.camera);
     }
-    const target = Math.max(-0.3, Math.min(0.3, idle + mouseInfluence));
-    headRotation.current += (target - headRotation.current) * dt * 1.4;
-    uniforms.uHeadRotationY.value = headRotation.current;
+    s.headWorld.copy(data.headCentre).applyMatrix4(group.matrixWorld);
+    state.camera.getWorldDirection(s.forward);
+    const reach = (state.camera.position.distanceTo(s.headWorld) - 0.3) / Math.max(0.2, s.raycaster.ray.direction.dot(s.forward));
+    s.target.copy(s.raycaster.ray.origin).addScaledVector(s.raycaster.ray.direction, reach)
+      .applyMatrix4(s.inverse).sub(data.headCentre).normalize();
+    s.qFull.setFromUnitVectors(data.beak, s.target);
+    const angle = 2 * Math.acos(Math.min(1, Math.abs(s.qFull.w)));
+    s.qGoal.slerpQuaternions(s.qRest, s.qFull, 0.9 * Math.min(1, HEAD_MAX_TURN / Math.max(angle, 1e-4)));
+    s.qNow.slerp(s.qGoal, 1 - Math.exp(-dt * HEAD_FOLLOW));
+    const half = Math.sqrt(Math.max(1e-8, 1 - s.qNow.w * s.qNow.w));
+    const headAngle = 2 * Math.acos(THREE.MathUtils.clamp(s.qNow.w, -1, 1));
+    u.uHeadAngle.value = headAngle > Math.PI ? headAngle - 2 * Math.PI : headAngle;
+    if (half > 1e-4) u.uHeadAxis.value.set(s.qNow.x / half, s.qNow.y / half, s.qNow.z / half);
 
     // Keep animating while the hero is on screen; the IntersectionObserver and
     // the scroll listener wake the loop again when it comes back.
@@ -694,43 +663,45 @@ function CrowShaderMesh({ cellRef, textRef, scrollRef, mouseRef, isHoveringRef }
   });
 
   return (
-    <points ref={pointsRef} scale={[meshW, meshH, 1]} position={[xOffset, yOffset, 0]}>
-      <planeGeometry ref={geometryRef} args={[1, 1, segments, segments]} />
-      <shaderMaterial vertexShader={vertexShader} fragmentShader={fragmentShader} uniforms={uniforms} transparent depthWrite={false} />
-    </points>
+    <group ref={groupRef}>
+      <mesh geometry={occluderGeometry} renderOrder={-1} frustumCulled={false}>
+        <shaderMaterial
+          vertexShader={occluderVertexShader}
+          fragmentShader={occluderFragmentShader}
+          uniforms={uniforms}
+          colorWrite={false}
+          side={THREE.DoubleSide}
+        />
+      </mesh>
+      <points geometry={pointsGeometry} frustumCulled={false}>
+        <shaderMaterial vertexShader={vertexShader} fragmentShader={fragmentShader} uniforms={uniforms} transparent depthWrite={false} />
+      </points>
+    </group>
   );
 }
 
 /* ─── CROW SCENE — Canvas wrapper, lazy-loaded from page.tsx ────────────────── */
 
-export function CrowScene({ cellRef, textRef, scrollRef, mouseRef, isHoveringRef }: {
+export function CrowScene({ cellRef, scrollRef, isHoveringRef }: {
   cellRef: { current: HTMLElement | null };
-  textRef: { current: HTMLElement | null };
   scrollRef: { current: number };
-  mouseRef: { current: { x: number; y: number } };
   isHoveringRef: { current: boolean };
 }) {
   return (
     <CrowSceneBoundary>
     <Suspense fallback={<div className="absolute inset-0 bg-[#F5F5F4]" />}>
       <Canvas
-        // Draw only when asked: see "Render budget" in CrowShaderMesh.
+        // Draw only when asked: see "Render budget" in CrowBird.
         frameloop="demand"
-        // The canvas covers the hero's controls now, so it stays out of the
-        // pointer's way entirely: the mousemove the crow tracks is the
-        // section's, and it has to reach the section.
+        // The canvas covers the hero's controls, so it stays out of the
+        // pointer's way entirely: the bird listens on the window and on its
+        // own grid cell instead.
         style={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none" }}
-        camera={{ position: [0, 0, 5], fov: 45 }}
+        camera={{ position: [0, 0, 5], fov: CAMERA_FOV }}
         dpr={[1, 2]}
         gl={{ alpha: true, antialias: false }}
       >
-        <CrowShaderMesh
-          cellRef={cellRef}
-          textRef={textRef}
-          scrollRef={scrollRef}
-          mouseRef={mouseRef}
-          isHoveringRef={isHoveringRef}
-        />
+        <CrowBird cellRef={cellRef} scrollRef={scrollRef} isHoveringRef={isHoveringRef} />
       </Canvas>
     </Suspense>
     </CrowSceneBoundary>

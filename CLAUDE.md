@@ -49,11 +49,14 @@ Defined once in `src/lib/projects.ts` (`PROJECTS[id].brand`) — update there, n
 5. Ania Kampania → /projects/ania-kampania → Up Next: Folk Culture Center
 
 ## Ważne
-- NIGDY nie zmieniaj logiki ptaka (CrowShaderMesh, teraz w `src/components/CrowScene.tsx`) bez pytania
-- Scroll rozsypuje ptaka (uScroll w shaderze) — chmura ma być widoczna w pełnej opacity, NIE wygaszaj warstwy canvasu. To maska kolumnowa schodzi z drogi: `crowMaskOpen()` w page.tsx powiela stałe eksplozji z shadera i liczy z nich `--mask-open` (0 → 1), a stopy rampy skalują się do zera. Zmiana stałych w shaderze wymaga zmiany w page.tsx
-- Canvas ptaka pokrywa całą sekcję hero (`.crow-canvas`, absolute inset-0). Pusty `.crow-cell` w gridzie to element pomiarowy — fit czyta jego rect, nie canvas. Zasięg cząsteczek ustala maska w globals.css (spill + dziura na blok tekstowy), nie overflow
-- Canvas ptaka ma `frameloop="demand"`: rysuje w sposób ciągły tylko, gdy hero jest w widoku (IntersectionObserver na canvasie); pod reduced motion tylko do wyrównania `uScroll`. Budzą go scroll, powrót karty i wejście hero w widok. Awaria WebGL jest łapana granicą błędów w `CrowScene.tsx` — ptak się nie rysuje, reszta strony działa
-- Produkcyjna wrona to wersja z `bc89142`. Wersja preview (trwała scena w layoucie, odlot S1 — commit `953bd53`) i prototyp nowej wrony leżą w `git stash` — nie przywracać bez decyzji autora
+- NIGDY nie zmieniaj logiki ptaka (`CrowBird` w `src/components/CrowScene.tsx`) bez pytania
+- Ptak to prawdziwa bryła 3D z cząsteczek (od 12.12.2026). Punkty i normalne pochodzą ze skanu kruka na licencji CC0 (Wirtualne Muzea Małopolski, Sketchfab); `scripts/make_crow_points.py` buduje z niego `public/crow-3d.bin` (układ pliku opisany na końcu skryptu). Pliku .glb nie ma w repo
+- Decyzje autora o ptaku, nie zmieniać bez pytania: patrzy w lewo (`HOME_YAW`), bez oczu, gałąź widoczna i wygaszana w dół, głowa podąża za kursorem płynnie i najwyżej o 30 stopni, po przeciągnięciu ptak zostaje tam, gdzie go zostawiono (nie wraca sam), promień odpychania kursorem 0,09 szerokości siatki
+- Liczba kropek na ekranie jest dobierana przy starcie (`DOTS_DESKTOP` 16 787, `DOTS_PHONE` 5 159, czyli 140% tego, co rysował płaski ptak). W pliku jest ok. 44 tys. punktów ptaka, bo połowa zawsze jest po niewidocznej stronie; chowa je niewidoczna bryła pisząca tylko głębię
+- Scroll rozsypuje ptaka wzorem płaskiego ptaka: `uScroll^2 * 2.5 * 45` szerokości siatki, promieniowo od środka, przezroczystość `1 - 1.5 * uScroll`. `uScroll` to postęp przewijania całej strony (`scrollRef` z page.tsx). Chmura ma być widoczna, NIE wygaszaj warstwy canvasu
+- Canvas ptaka pokrywa całą sekcję hero (`.crow-canvas`, absolute inset-0) i nie przyjmuje zdarzeń wskaźnika. Pusty `.crow-cell` w gridzie to pole, w którym układ jednokolumnowy centruje ptaka, i powierzchnia, którą się go obraca (pointerdown, `touch-action: pan-y`). Maski kolumnowej już nie ma
+- Canvas ptaka ma `frameloop="demand"`: rysuje w sposób ciągły tylko, gdy hero jest w widoku (IntersectionObserver na canvasie); pod reduced motion tylko do wyrównania `uScroll` i podczas obracania. Budzą go scroll, powrót karty i wejście hero w widok. Awaria WebGL jest łapana granicą błędów w `CrowScene.tsx`: ptak się nie rysuje, reszta strony działa
+- Poprzedni, płaski ptak z tekstury `crow-particles.webp` to wersja z `bc89142`. Wersja preview (trwała scena w layoucie, odlot S1, commit `953bd53`) i wcześniejszy prototyp leżą w `git stash`, nie przywracać bez decyzji autora
 - Hero text block: widoczny od razu (fade + 12px translate, 600ms, start 300ms po mount) — NIE może czekać na załadowanie sceny z ptakiem. Kontener ma pointer-events: none, tylko przycisk i link mają auto, żeby ptak dalej reagował na kursor
 - prefers-reduced-motion: wyłącz animacje
 - Strona musi startować od góry (scrollTo 0,0)
