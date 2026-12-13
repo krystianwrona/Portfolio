@@ -63,13 +63,14 @@ const vertexShader = /* glsl */ `
       sin(uTime * jit * 1.2 + aSeed.x * 100.0) * 0.005
     ) * uMesh.x;
 
-    // Cursor repel: the flat bird's formula with half its reach (0.09 of the
-    // mesh width, not 0.18): this bird is larger on screen, so the same share
-    // cleared a circle a third of the viewport wide
+    // Cursor repel: the flat bird's formula, scaled down. Reach 0.04 of the
+    // mesh width (the flat bird: 0.18), push 0.009 (0.015). This bird is larger
+    // on screen, so the flat bird's shares cleared a circle a third of the
+    // viewport wide; now the cursor only parts the dots right under it.
     vec3 rel = p - uRayO;
     vec3 perp = rel - dot(rel, uRayD) * uRayD;
-    float push = smoothstep(0.09, 0.0, length(perp) / uMesh.x) * uHover;
-    p += (normalize(perp + 1e-4) * 0.015 - uRayD * 0.0075) * push * uMesh.x;
+    float push = smoothstep(0.04, 0.0, length(perp) / uMesh.x) * uHover;
+    p += (normalize(perp + 1e-4) * 0.009 - uRayD * 0.0045) * push * uMesh.x;
 
     // Assembly: particles fly in from a loose cloud
     float k = clamp(uAssembly * 1.6 - aSeed.z * 0.6, 0.0, 1.0);
