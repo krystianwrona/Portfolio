@@ -65,14 +65,14 @@ const vertexShader = /* glsl */ `
       sin(uTime * jit * 1.2 + aSeed.x * 100.0) * 0.005
     ) * uMesh.x * mix(1.0, 0.25, step(1.5, aKind));
 
-    // Cursor repel: the flat bird's formula, scaled down. Reach 0.04 of the
-    // mesh width (the flat bird: 0.18), push 0.009 (0.015). This bird is larger
+    // Cursor repel: the flat bird's formula, kept minimal. Reach 0.022 of the
+    // mesh width (the flat bird: 0.18), push 0.005 (0.015). This bird is larger
     // on screen, so the flat bird's shares cleared a circle a third of the
-    // viewport wide; now the cursor only parts the dots right under it.
+    // viewport wide; now the cursor only nudges the dots right under it.
     vec3 rel = p - uRayO;
     vec3 perp = rel - dot(rel, uRayD) * uRayD;
-    float push = smoothstep(0.04, 0.0, length(perp) / uMesh.x) * uHover;
-    p += (normalize(perp + 1e-4) * 0.009 - uRayD * 0.0045) * push * uMesh.x;
+    float push = smoothstep(0.022, 0.0, length(perp) / uMesh.x) * uHover;
+    p += (normalize(perp + 1e-4) * 0.005 - uRayD * 0.0025) * push * uMesh.x;
 
     // A click ruffles the feathers: one wave of lifted dots that starts under
     // the cursor, crosses the bird and settles (uRuffleT is seconds since the
@@ -286,8 +286,8 @@ const CLICK_MAX_MS = 400;
 const CAMERA_FOV = 17;
 // Row layout: the bird's share of the hero's width, capped by a share of its
 // height, with its centre this far right of the hero's centre and a little low
-const ROW_W_OF_HERO = 0.62;
-const ROW_H_OF_HERO = 0.76;
+const ROW_W_OF_HERO = 0.68;
+const ROW_H_OF_HERO = 0.835;
 const ROW_SHIFT_X = 0.12;
 const ROW_SHIFT_Y = 0.035;
 // In the start view the body reaches this far either side of the bird's centre,
