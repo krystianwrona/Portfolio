@@ -9,8 +9,8 @@ import * as THREE from "three";
    museum scan (CC0, see scripts/make_crow_points.py, which builds
    public/crow-3d.bin); the shader decides which of them are drawn, so the bird
    shades itself again whenever it turns. It can be dragged round, its head
-   follows the cursor, and scrolling blows it apart exactly as the flat bird
-   before it did. */
+   follows the cursor, the cursor is its lamp, a click ruffles its feathers,
+   and scrolling blows it apart exactly as the flat bird before it did. */
 
 /* ─── GLSL ───────────────────────────────────────────────────────────────── */
 
@@ -32,8 +32,8 @@ const HEAD_GLSL = /* glsl */ `
 
 const vertexShader = /* glsl */ `
   ${HEAD_GLSL}
-  uniform float uTime, uAssembly, uSize, uMotion, uHover, uKeep, uCloud, uScroll;
-  uniform vec3 uLight, uRayO, uRayD, uHeadC, uBeak;
+  uniform float uTime, uAssembly, uSize, uMotion, uHover, uKeep, uCloud, uScroll, uRuffleT;
+  uniform vec3 uLight, uRayO, uRayD, uHeadC, uBeak, uRuffleO, uRuffleD;
   uniform vec2 uMesh, uPerchY;
   attribute float aTone, aKind;
   attribute vec4 aSeed;
@@ -55,13 +55,15 @@ const vertexShader = /* glsl */ `
     }
 
     // Idle micro-motion: the flat bird's own amounts, as shares of the mesh width
-    // (frozen when uTime stops under reduced motion)
+    // (frozen when uTime stops under reduced motion). The perch, the beak layer
+    // and the legs layer are thin shapes drawn by their outline: they get a
+    // quarter of it, or the outline blurs away.
     float jit = 2.0 + aSeed.x * 2.0;
     p += vec3(
       sin(uTime * jit + aSeed.x * 100.0) * 0.003,
       cos(uTime * jit * 0.8 + aSeed.x * 100.0) * 0.003,
       sin(uTime * jit * 1.2 + aSeed.x * 100.0) * 0.005
-    ) * uMesh.x;
+    ) * uMesh.x * mix(1.0, 0.25, step(1.5, aKind));
 
     // Cursor repel: the flat bird's formula, scaled down. Reach 0.04 of the
     // mesh width (the flat bird: 0.18), push 0.009 (0.015). This bird is larger
@@ -71,6 +73,13 @@ const vertexShader = /* glsl */ `
     vec3 perp = rel - dot(rel, uRayD) * uRayD;
     float push = smoothstep(0.04, 0.0, length(perp) / uMesh.x) * uHover;
     p += (normalize(perp + 1e-4) * 0.009 - uRayD * 0.0045) * push * uMesh.x;
+
+    // A click ruffles the feathers: one wave of lifted dots that starts under
+    // the cursor, crosses the bird and settles (uRuffleT is seconds since the
+    // click; it never starts under reduced motion)
+    vec3 fromClick = p - uRuffleO;
+    float ruffleAt = uRuffleT - length(fromClick - dot(fromClick, uRuffleD) * uRuffleD) / uMesh.x * 0.6;
+    p += n * smoothstep(0.0, 0.07, ruffleAt) * exp(-max(ruffleAt, 0.0) * 4.2) * (0.006 + 0.03 * aSeed.w);
 
     // Assembly: particles fly in from a loose cloud
     float k = clamp(uAssembly * 1.6 - aSeed.z * 0.6, 0.0, 1.0);
@@ -88,9 +97,23 @@ const vertexShader = /* glsl */ `
     // number of dots on screen is the one the design calls for.
     float shade = 1.0 - (dot(nW, uLight) * 0.5 + 0.5);
     float density = 0.27 + 0.74 * pow(shade, 1.15) + 0.45 * pow(1.0 - aTone, 2.0) + 0.55 * pow(1.0 - abs(facing), 4.0);
-    density += 0.3 * smoothstep(0.035, 0.07, dot(position - uHeadC, uBeak)); // the beak stays solid
-    float isPerch = step(1.5, aKind);
-    density *= uKeep * mix(1.0, 0.9 * smoothstep(uPerchY.x, uPerchY.y, position.y), isPerch); // the perch fades out downwards
+    density += 0.45 * smoothstep(0.035, 0.07, dot(position - uHeadC, uBeak)); // the beak stays solid
+    density *= uKeep;
+
+    // The perch (kind 2) and the second layers on the beak (3) and the legs (4)
+    // are drawn by their outline instead: dense where the surface turns away
+    // from the viewer, sparse where it faces them. They are not part of the
+    // solved dot count, only scaled down with it on phones.
+    float isLeg = step(3.5, aKind);
+    float isBeak = step(2.5, aKind) * (1.0 - isLeg);
+    float isPerch = step(1.5, aKind) * step(aKind, 2.5);
+    float isExtra = max(isBeak, isLeg); // a second layer: never part of a cloud
+    float rim = pow(1.0 - abs(facing), 1.5);
+    float thin = min(uKeep, 1.0);
+    float perchFade = smoothstep(uPerchY.x, uPerchY.y, position.y); // the perch fades out downwards
+    density = mix(density, (0.1 + 0.12 * shade + 1.15 * rim) * thin * perchFade, isPerch);
+    density = mix(density, (0.12 + 0.15 * shade + 1.15 * rim) * thin, isLeg);
+    density = mix(density, (0.24 + 0.26 * shade + 0.35 * pow(1.0 - abs(facing), 3.0)) * thin, isBeak);
 
     // Scroll explode, the flat bird's formula: every dot flies straight out
     // from the bird's centre by the same distance (skipped under reduced motion)
@@ -98,17 +121,20 @@ const vertexShader = /* glsl */ `
     float cloud = smoothstep(0.0, 0.06, boom);
     float on = smoothstep(density, density - 0.07, aSeed.x) * mix(smoothstep(-0.06, 0.14, facing), 1.0, cloud);
     float loose = max(1.0 - k, step(aSeed.y, 0.55 * tail)); // particles off the surface always show
-    on = mix(on, 1.0, clamp(loose * 3.0, 0.0, 1.0) * step(aSeed.x, uCloud * 1.6) * (1.0 - isPerch));
-    on = mix(on, step(aSeed.x, uCloud), cloud); // as a cloud, the same number of dots again
+    on = mix(on, 1.0, clamp(loose * 3.0, 0.0, 1.0) * step(aSeed.x, uCloud * 1.6) * (1.0 - isPerch) * (1.0 - isExtra));
+    on = mix(on, step(aSeed.x, uCloud) * (1.0 - isExtra), cloud); // as a cloud, the same number of dots again
 
     vec4 mv = viewMatrix * wp;
     vec3 centre = (viewMatrix * modelMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+    // Depth: dots nearer the viewer are larger, the farthest smaller and paler
+    // (+1 nearest, -1 farthest; not once the bird is a cloud)
+    float near = clamp((mv.z - centre.z) / 0.3, -1.0, 1.0) * (1.0 - cloud);
     vec3 outward = normalize(vec3((mv.xy - centre.xy) / uMesh, (aSeed.x - 0.5) * 0.5));
     mv.xyz += outward * vec3(uMesh, uMesh.x * 0.25) * boom;
     gl_Position = projectionMatrix * mv;
 
-    float size = uSize * on;
-    vAlpha = alpha * min(size, 1.0) * clamp(1.0 - uScroll * 1.5, 0.0, 1.0);
+    float size = uSize * on * (1.0 + 0.28 * near);
+    vAlpha = alpha * min(size, 1.0) * (1.0 + 0.4 * min(near, 0.0)) * clamp(1.0 - uScroll * 1.5, 0.0, 1.0);
     gl_PointSize = max(size, 1.0);
     if (size < 0.15 || vAlpha < 0.02) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
   }
@@ -238,6 +264,24 @@ const HEAD_MAX_TURN = THREE.MathUtils.degToRad(30);
 // Follow rate, 1/s: settles in about half a second, no jumps
 const HEAD_FOLLOW = 3.2;
 
+// The light when the cursor is away, and how fast the lamp follows it (1/s).
+// With the cursor over the hero the light comes from the cursor's side: that
+// side of the bird thins out, the far side fills in.
+const LIGHT_REST = new THREE.Vector3(-0.62, 0.5, 0.6).normalize();
+const LIGHT_REACH = 1.7;
+const LIGHT_FRONT = 0.75; // never from behind, never fully side-on
+const LIGHT_FOLLOW = 5;
+
+// Left alone, the bird sways a few degrees either way, so its depth shows
+// without anyone having to grab it. Starts this long after it was last touched.
+const SWAY = THREE.MathUtils.degToRad(8);
+const SWAY_PERIOD = 14;
+const SWAY_WAIT_MS = 1500;
+
+// A press that neither moved nor lasted is a click, and ruffles the feathers
+const CLICK_MAX_PX = 6;
+const CLICK_MAX_MS = 400;
+
 // ── Placement ───────────────────────────────────────────────────────────────
 const CAMERA_FOV = 17;
 // Row layout: the bird's share of the hero's width, capped by a share of its
@@ -339,9 +383,12 @@ function CrowBird({ cellRef, scrollRef, isHoveringRef }: {
     uBeak:      { value: data.beak.clone() },
     uPerchY:    { value: data.perchY.clone() },
     uMesh:      { value: new THREE.Vector2(meshW, meshW / 2) },
-    uLight:     { value: new THREE.Vector3(-0.62, 0.5, 0.6).normalize() },
+    uLight:     { value: LIGHT_REST.clone() },
     uRayO:      { value: new THREE.Vector3() },
     uRayD:      { value: new THREE.Vector3(0, 0, -1) },
+    uRuffleO:   { value: new THREE.Vector3() },
+    uRuffleD:   { value: new THREE.Vector3(0, 0, -1) },
+    uRuffleT:   { value: 99 },
     uTime:      { value: 0 },
     uScroll:    { value: 0 },
     uHover:     { value: 0 },
@@ -445,7 +492,7 @@ function CrowBird({ cellRef, scrollRef, isHoveringRef }: {
     if (matchedDots.current !== target) {
       matchedDots.current = target;
       const e = new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(HOME_PITCH, HOME_YAW, 0, "YXZ")).elements;
-      const L = uniforms.uLight.value;
+      const L = LIGHT_REST; // the resting light, wherever the lamp is right now
       const hc = data.headCentre;
       const bk = data.beak;
       const base: number[] = [];
@@ -463,7 +510,7 @@ function CrowBird({ cellRef, scrollRef, isHoveringRef }: {
         if (facing < 0.04) continue;
         const shade = 1 - ((nx * L.x + ny * L.y + nz * L.z) * 0.5 + 0.5);
         const beak = THREE.MathUtils.smoothstep((x - hc.x) * bk.x + (y - hc.y) * bk.y + (z - hc.z) * bk.z, 0.035, 0.07);
-        base.push(0.27 + 0.74 * Math.pow(shade, 1.15) + 0.45 * Math.pow(1 - data.tone[i], 2) + 0.55 * Math.pow(1 - Math.abs(facing), 4) + 0.3 * beak);
+        base.push(0.27 + 0.74 * Math.pow(shade, 1.15) + 0.45 * Math.pow(1 - data.tone[i], 2) + 0.55 * Math.pow(1 - Math.abs(facing), 4) + 0.45 * beak);
         rnd.push(data.seed[i * 4]);
       }
       const drawn = (keep: number) => { let n = 0; for (let i = 0; i < base.length; i++) if (rnd[i] < base[i] * keep - 0.035) n++; return n; };
@@ -505,20 +552,29 @@ function CrowBird({ cellRef, scrollRef, isHoveringRef }: {
   // The canvas is transparent to the pointer (it covers the hero's controls),
   // so the bird listens elsewhere: the cursor's position on the window, and
   // drags on its own grid cell, which is the empty box beside the copy. The
-  // bird stays where it is turned to: it never swings back on its own.
+  // bird stays where it is turned to: it never swings back on its own (the
+  // idle sway turns about wherever it was left).
   const pointer = useRef({ x: 0, y: 0 });
-  const turn = useRef({ yaw: HOME_YAW, pitch: HOME_PITCH, addYaw: 0, addPitch: 0, spinYaw: 0, spinPitch: 0, dragging: false, lastX: 0, lastY: 0 });
+  const turn = useRef({
+    yaw: HOME_YAW, pitch: HOME_PITCH, addYaw: 0, addPitch: 0, spinYaw: 0, spinPitch: 0,
+    dragging: false, lastX: 0, lastY: 0,
+    downX: 0, downY: 0, downAt: 0, touchedAt: -1e9, ruffle: false,
+    swayAmp: 0, swayPhase: 0, swayYaw: 0,
+  });
   useEffect(() => {
     const canvas = gl.domElement;
     const cell = cellRef.current;
     const t = turn.current;
 
-    const onMove = (e: PointerEvent) => {
+    const track = (e: PointerEvent) => {
       const r = canvas.getBoundingClientRect();
       if (r.width && r.height) {
         pointer.current.x = ((e.clientX - r.left) / r.width) * 2 - 1;
         pointer.current.y = -(((e.clientY - r.top) / r.height) * 2 - 1);
       }
+    };
+    const onMove = (e: PointerEvent) => {
+      track(e);
       if (t.dragging) {
         const dx = e.clientX - t.lastX, dy = e.clientY - t.lastY;
         t.lastX = e.clientX; t.lastY = e.clientY;
@@ -529,12 +585,20 @@ function CrowBird({ cellRef, scrollRef, isHoveringRef }: {
     };
     const onDown = (e: PointerEvent) => {
       if (e.button !== 0) return;
+      track(e); // a finger lands without a move before it
       t.dragging = true; t.lastX = e.clientX; t.lastY = e.clientY; t.spinYaw = 0; t.spinPitch = 0;
+      t.downX = e.clientX; t.downY = e.clientY; t.downAt = performance.now();
+      // The sway so far becomes part of the turn, so nothing jumps
+      t.yaw += t.swayYaw; t.swayAmp = 0; t.swayPhase = 0; t.swayYaw = 0;
       cell?.setPointerCapture(e.pointerId);
       if (cell) cell.style.cursor = "grabbing";
     };
-    const onUp = () => {
+    const onUp = (e: PointerEvent) => {
+      if (!t.dragging) return;
+      const now = performance.now();
+      if (e.type === "pointerup" && Math.hypot(e.clientX - t.downX, e.clientY - t.downY) < CLICK_MAX_PX && now - t.downAt < CLICK_MAX_MS) t.ruffle = true;
       t.dragging = false;
+      t.touchedAt = now;
       if (cell) cell.style.cursor = "grab";
       invalidate();
     };
@@ -573,6 +637,8 @@ function CrowBird({ cellRef, scrollRef, isHoveringRef }: {
     qGoal: new THREE.Quaternion(),
     qFull: new THREE.Quaternion(),
     qRest: new THREE.Quaternion(),
+    origin: new THREE.Vector3(),
+    lightGoal: new THREE.Vector3(),
   }), []);
 
   useFrame((state, delta) => {
@@ -604,11 +670,19 @@ function CrowBird({ cellRef, scrollRef, isHoveringRef }: {
     }
     t.pitch = THREE.MathUtils.clamp(t.pitch, PITCH_MIN, PITCH_MAX);
     const turning = t.dragging || t.spinYaw !== 0 || t.spinPitch !== 0;
-    group.rotation.set(t.pitch, t.yaw, 0, "YXZ");
+
+    // Idle sway, about wherever the bird was left (none under reduced motion)
+    const resting = !reducedMotion.current && !turning && performance.now() - t.touchedAt > SWAY_WAIT_MS;
+    t.swayAmp += ((resting ? 1 : 0) - t.swayAmp) * (1 - Math.exp(-dt * 0.9));
+    if (resting) t.swayPhase += (dt * Math.PI * 2) / SWAY_PERIOD;
+    t.swayYaw = t.swayAmp * SWAY * Math.sin(t.swayPhase);
+
+    group.rotation.set(t.pitch, t.yaw + t.swayYaw, 0, "YXZ");
     group.updateMatrixWorld();
 
     if (reducedMotion.current) {
       // static assembled state: only a drag or the scroll fade asks for frames
+      t.ruffle = false;
       if ((settling || turning) && inViewRef.current) invalidate();
       return;
     }
@@ -635,6 +709,28 @@ function CrowBird({ cellRef, scrollRef, isHoveringRef }: {
     s.raycaster.setFromCamera(s.ndc, state.camera);
     u.uRayO.value.copy(s.raycaster.ray.origin).applyMatrix4(s.inverse);
     u.uRayD.value.copy(s.raycaster.ray.direction).transformDirection(s.inverse);
+
+    // Ruffle: the wave starts on the ray the click was made on
+    if (t.ruffle) {
+      t.ruffle = false;
+      u.uRuffleO.value.copy(u.uRayO.value);
+      u.uRuffleD.value.copy(u.uRayD.value);
+      u.uRuffleT.value = 0;
+    } else {
+      u.uRuffleT.value += dt;
+    }
+
+    // Lamp: the light leans towards the cursor, measured from the bird's centre
+    // on screen; with the cursor away it goes back to its resting place
+    s.lightGoal.copy(LIGHT_REST);
+    if (isHoveringRef.current) {
+      s.origin.set(0, 0, 0).applyMatrix4(group.matrixWorld).project(state.camera);
+      const aspect = (state.camera as THREE.PerspectiveCamera).aspect;
+      s.lightGoal
+        .set((pointer.current.x - s.origin.x) * aspect * LIGHT_REACH, (pointer.current.y - s.origin.y) * LIGHT_REACH, 0)
+        .clampLength(0, 1).setZ(LIGHT_FRONT).normalize();
+    }
+    u.uLight.value.lerp(s.lightGoal, 1 - Math.exp(-dt * LIGHT_FOLLOW)).normalize();
 
     // Head: looks at the cursor while it is over the hero, otherwise takes a
     // slow look around. The target is a point on a plane a little in front of
