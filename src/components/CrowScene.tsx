@@ -285,9 +285,11 @@ const CLICK_MAX_MS = 400;
 // ── Placement ───────────────────────────────────────────────────────────────
 const CAMERA_FOV = 17;
 // Row layout: the bird's share of the hero's width, capped by a share of its
-// height, with its centre this far right of the hero's centre and a little low
+// height, with its centre this far right of the hero's centre and a little low.
+// The height share leaves room under the fixed navbar (7vh) for the head to
+// look up: at 0.835 the crown reached the navbar on a wide, short screen.
 const ROW_W_OF_HERO = 0.68;
-const ROW_H_OF_HERO = 0.835;
+const ROW_H_OF_HERO = 0.78;
 const ROW_SHIFT_X = 0.12;
 const ROW_SHIFT_Y = 0.035;
 // In the start view the body reaches this far either side of the bird's centre,
