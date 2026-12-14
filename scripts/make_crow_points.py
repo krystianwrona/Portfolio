@@ -11,6 +11,8 @@ What the script does:
   2. tells the perch from the bird by texture colour (warm and bright against dark feathers)
      and keeps only the top of the perch;
   3. samples the surface evenly, with normals smoothed over the surface and a tone taken from the texture;
+     the perch is sampled denser than the bird, and the beak and the legs get a second layer of their own,
+     because the page draws those three by their outline;
   4. decimates the same surface into a light "occluder" mesh that the page draws to the depth buffer only,
      so particles on the far side of the bird stay hidden;
   5. writes everything as one little-endian binary file (layout at the bottom of this file).
@@ -26,6 +28,10 @@ PERCH_TOP = 0.38         # m above the ground: everything higher is bird (used t
 PERCH_FLOOR = 0.13       # m above the ground: the perch below this is dropped
 NECK = (0.22, 0.60)      # x, y of the neck pivot in the aligned scan, read off the side view
 OCCLUDER_FACES = 16000
+PERCH_DENSITY = 2.5      # perch particles per unit of surface, against the bird's
+BEAK_COUNT = 900         # second layer on the beak
+BEAK_FROM = 0.052        # m from the head's centre along the beak: where that layer starts
+LEGS_COUNT = 3500        # second layer on the legs and feet
 
 def load(path):
     scene = trimesh.load(path, process=False)
@@ -93,11 +99,11 @@ if __name__ == '__main__':
 
     pf = m.faces[is_perch]; pf = pf[v[pf].mean(1)[:, 1] > PERCH_FLOOR]
     pm = trimesh.Trimesh(v, pf, process=False)
-    pp, ppn, _ = sample(pm, int(COUNT * pm.area / bird.area), 9)
+    pp, ppn, _ = sample(pm, int(PERCH_DENSITY * COUNT * pm.area / bird.area), 9)
     pts = np.vstack([pts, pp]); pn = np.vstack([pn, ppn]); pt = np.r_[pt, np.full(len(pp), 0.75)]; kind = np.r_[kind, np.full(len(pp), 2, np.uint8)]
 
     bp = pts[kind == 0]; c = (bp.min(0) + bp.max(0)) / 2                 # the bird, without its perch, is centred on the origin
-    pts = pts - c; bp = pts[kind == 0]; ext = float(np.abs(pts).max())
+    pts = pts - c; bp = pts[kind == 0]
 
     of = np.vstack([bird.faces, pf]); used = np.unique(of); remap = -np.ones(n_v, int); remap[used] = np.arange(len(used))
     occ = trimesh.Trimesh(v[used] - c, remap[of], process=False).simplify_quadric_decimation(face_count=OCCLUDER_FACES)
@@ -109,6 +115,19 @@ if __name__ == '__main__':
     centre = head.mean(0); beak = head[np.argmax(head[:, 0])] - centre; beak /= np.linalg.norm(beak)
     size = np.ptp(bp, axis=0)
 
+    # Second layers, added last so that every particle before them keeps its place in the file,
+    # and with it the random numbers the page deals out in file order.
+    cen = v[bird.faces].mean(1)
+    # the beak: everything past BEAK_FROM along its axis
+    xp, xn, _ = sample(trimesh.Trimesh(v, bird.faces[(cen - c - centre) @ beak > BEAK_FROM], process=False), BEAK_COUNT, 5)
+    # legs and feet, read off the side view of the aligned scan: below the belly and in front of the tail,
+    # without the belly feathers above the thighs
+    legs = (cen[:, 1] < 0.405) & (cen[:, 0] > -0.06) & ((cen[:, 1] < 0.365) | (cen[:, 0] > 0.02))
+    lp, ln, _ = sample(trimesh.Trimesh(v, bird.faces[legs], process=False), LEGS_COUNT, 6)
+    for extra, en, k in ((xp, xn, 3), (lp, ln, 4)):
+        pts = np.vstack([pts, extra - c]); pn = np.vstack([pn, en]); pt = np.r_[pt, np.full(len(extra), 0.3)]; kind = np.r_[kind, np.full(len(extra), k, np.uint8)]
+    ext = float(np.abs(pts).max())
+
     head_f = [ext, occ_ext, size[0], size[1], *spine, *pivot, *centre, *beak, PERCH_FLOOR - c[1], 0.30 - c[1]]
     blob = b'CRW1' + struct.pack('<3I', len(pts), len(occ.vertices), len(occ.faces)) + struct.pack(f'<{len(head_f)}f', *head_f)
     assert len(blob) % 4 == 0 and len(head_f) == 18
@@ -119,7 +138,7 @@ if __name__ == '__main__':
     blob += pad4(np.round(occ.vertices / occ_ext * 32767).astype('<i2').tobytes())
     blob += pad4(occ.faces.astype('<u2').tobytes())
     out.parent.mkdir(parents=True, exist_ok=True); out.write_bytes(blob)
-    print(f'{len(pts)} particles ({int((kind == 2).sum())} on the perch), occluder {len(occ.faces)} triangles, bird {size.round(3)} m, {len(blob) / 1024:.0f} kB -> {out}')
+    print(f'{len(pts)} particles ({int((kind == 0).sum())} bird, {int((kind == 2).sum())} perch, {int((kind == 3).sum())} beak, {int((kind == 4).sum())} legs), occluder {len(occ.faces)} triangles, bird {size.round(3)} m, {len(blob) / 1024:.0f} kB -> {out}')
 
 # File layout (little-endian, every block padded to 4 bytes):
 #   char[4]  "CRW1"
@@ -129,6 +148,6 @@ if __name__ == '__main__':
 #   int16    particles x 3   position / 32767 * position scale
 #   int8     particles x 3   normal / 127
 #   uint8    particles       texture tone, 0 dark .. 255 light
-#   uint8    particles       kind: 0 bird, 2 perch
+#   uint8    particles       kind: 0 bird, 2 perch, 3 second layer on the beak, 4 second layer on the legs
 #   int16    vertices x 3    occluder position / 32767 * occluder scale
 #   uint16   triangles x 3   occluder indices
