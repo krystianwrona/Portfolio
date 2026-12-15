@@ -13,7 +13,7 @@ export const translations: Record<string, Record<string, string>> = {
     'nav.aria.switchlang': 'Switch to Polish',
 
     // ── Hero ──
-    'hero.kicker': 'AI Product Builder & Product Designer',
+    'hero.kicker': 'AI Product Builder & Designer',
     'hero.headline': 'Where architecture meets code.',
     'hero.meta': 'Łódź · remote · open to full-time roles and freelance',
     'hero.cta.contact': 'Get in touch',
@@ -464,7 +464,7 @@ export const translations: Record<string, Record<string, string>> = {
     'nav.aria.switchlang': 'Przełącz na język angielski',
 
     // ── Hero ──
-    'hero.kicker': 'AI Product Builder & Product Designer',
+    'hero.kicker': 'AI Product Builder & Designer',
     'hero.headline': 'Gdzie architektura spotyka kod.',
     'hero.meta': 'Łódź · zdalnie · otwarty na etat i zlecenia',
     'hero.cta.contact': 'Napisz do mnie',
