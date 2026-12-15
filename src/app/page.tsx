@@ -98,7 +98,7 @@ const PERSON_JSON_LD = {
   name: "Krystian Wrona",
   url: SITE_URL,
   email: "krystian.wrona@protonmail.com",
-  jobTitle: "AI Product Builder & Design Engineer",
+  jobTitle: "AI Product Builder & Product Designer",
   alumniOf: {
     "@type": "CollegeOrUniversity",
     name: "Silesian University of Technology",
