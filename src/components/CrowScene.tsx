@@ -242,9 +242,11 @@ function parseCrow(buffer: ArrayBuffer): CrowData {
 /* ─── TUNING ─────────────────────────────────────────────────────────────── */
 
 // Dots on screen in the start view. The flat bird drew 11 991 on desktop and
-// 3 685 on phones; this one carries 40% more ink, by eye.
+// 3 685 on phones; this one carries 40% more ink, by eye. The phone's count
+// grew again when the bird on phones did (STACKED_W_OF_HERO 0.92 to 1.1), to
+// keep the dots as close together as they were.
 const DOTS_DESKTOP = 16787;
-const DOTS_PHONE = 5159;
+const DOTS_PHONE = 6900;
 // The flat bird's dense body was 0.707 of its mesh width. Its idle, repel and
 // explode amounts are all shares of that width, so the same reference is kept.
 const BODY_OF_MESH = 0.707;
@@ -303,9 +305,20 @@ const BODY_RIGHT_ARM = 0.38;
 // the column and there is no room above it.
 const ROW_COPY_OVERLAP = 0.16;
 const COMPACT_MAX_HEIGHT = 480;
-// Stacked layout: centred in its own grid cell
-const STACKED_W_OF_HERO = 0.92;
+// Stacked layout: in its own grid cell, a little right of its centre. The width
+// share is of the model's width, and the bird sits at an angle: at 1.1 the body
+// itself spans about 0.82 of the screen, and only the feathers drifting off the
+// tail run past the edge. The shift keeps the beak off the left edge when the
+// head turns that way. A short cell still caps the size by height.
+const STACKED_W_OF_HERO = 1.1;
 const STACKED_H_OF_CELL = 0.86;
+const STACKED_SHIFT_X = 0.025;
+// Stacked layout: the scroll that blows the bird apart is measured in screens,
+// not in shares of the whole page. A phone's page is many screens long, so by
+// the page's own progress the hero had scrolled away before the bird had
+// visibly burst. Over this many screens the burst runs its full course; the
+// bird is well apart after a quarter of a screen.
+const STACKED_EXPLODE_SCREENS = 2.5;
 // The stacked/column split is the hero grid's own condition — the same query,
 // so the crow can never disagree with the layout it is sitting in
 const ROW_LAYOUT_QUERY = "(orientation: landscape) and (min-width: 640px)";
@@ -473,7 +486,7 @@ function CrowBird({ cellRef, scrollRef, isHoveringRef }: {
         (data.height / STACKED_H_OF_CELL) * aspect * (size.height / cellH)
       );
       const worldPerPx = visibleW / size.width;
-      camX = -(cellRect.left + cellRect.width / 2 - (canvasRect.left + canvasRect.width / 2)) * worldPerPx;
+      camX = -(cellRect.left + cellRect.width / 2 + size.width * STACKED_SHIFT_X - (canvasRect.left + canvasRect.width / 2)) * worldPerPx;
       camY = (cellRect.top + cellRect.height / 2 - (canvasRect.top + canvasRect.height / 2)) * worldPerPx;
     }
 
@@ -651,10 +664,13 @@ function CrowBird({ cellRef, scrollRef, isHoveringRef }: {
     const s = scratch;
     const t = turn.current;
 
+    const scrollGoal = isRowLayout
+      ? scrollRef.current
+      : Math.min(1, window.scrollY / (window.innerHeight * STACKED_EXPLODE_SCREENS));
     // eslint-disable-next-line react-hooks/immutability -- Per-frame shader uniform updates inside the R3F frame loop; Three.js reads them on draw.
-    u.uScroll.value += (scrollRef.current - u.uScroll.value) * 0.14;
+    u.uScroll.value += (scrollGoal - u.uScroll.value) * 0.14;
     // Still easing towards the page's scroll position (see "Render budget").
-    const settling = Math.abs(scrollRef.current - u.uScroll.value) > 0.0005;
+    const settling = Math.abs(scrollGoal - u.uScroll.value) > 0.0005;
     // Skip the draw entirely once the bird has fully exploded/faded on scroll
     group.visible = u.uScroll.value < 0.99;
 
