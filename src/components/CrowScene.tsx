@@ -10,8 +10,8 @@ import * as THREE from "three";
    public/crow-3d.bin); the shader decides which of them are drawn, so the bird
    shades itself again whenever it turns. It can be dragged round, its body
    and head follow the cursor, the cursor is its lamp, feathers lift where the
-   cursor strokes it, a click ruffles them, and scrolling blows it apart
-   exactly as the flat bird before it did. */
+   cursor strokes it, a click ruffles them, now and then it puffs up or shakes
+   itself out, and scrolling blows it apart exactly as the flat bird did. */
 
 /* ─── GLSL ───────────────────────────────────────────────────────────────── */
 
@@ -29,11 +29,22 @@ const HEAD_GLSL = /* glsl */ `
   }
   vec3 headMove(vec3 p, float w) { return turn(p - uPivot, uHeadAngle * w) + uPivot; }
   vec3 headTurn(vec3 n, float w) { return turn(n, uHeadAngle * w); }
+
+  // A gesture of the body: a shiver about its long axis. The feet stay where
+  // they are (it fades to nothing towards them), and so does the perch.
+  uniform vec3 uBodyC, uBodyAxis, uFeet;
+  uniform float uShiver;
+  vec3 bodyMove(vec3 p, vec3 rest, float perch) {
+    float a = uShiver * smoothstep(0.05, 0.17, distance(rest, uFeet)) * (1.0 - perch);
+    float c = cos(a), s = sin(a);
+    vec3 v = p - uBodyC;
+    return v * c + cross(uBodyAxis, v) * s + uBodyAxis * dot(uBodyAxis, v) * (1.0 - c) + uBodyC;
+  }
 `;
 
 const vertexShader = /* glsl */ `
   ${HEAD_GLSL}
-  uniform float uTime, uAssembly, uSize, uMotion, uHover, uKeep, uCloud, uScroll, uRuffleT, uStroke;
+  uniform float uTime, uAssembly, uSize, uMotion, uHover, uKeep, uCloud, uScroll, uRuffleT, uRuffleBody, uStroke, uPuff;
   uniform vec3 uLight, uRayO, uRayD, uHeadC, uBeak, uRuffleO, uRuffleD;
   uniform vec2 uMesh, uPerchY;
   attribute float aTone, aKind;
@@ -42,7 +53,8 @@ const vertexShader = /* glsl */ `
 
   void main() {
     float w = headWeight(position);
-    vec3 p = headMove(position, w), n = headTurn(normal, w);
+    float onPerch = step(1.5, aKind) * step(aKind, 2.5);
+    vec3 p = bodyMove(headMove(position, w), position, onPerch), n = headTurn(normal, w);
     float alpha = 1.0;
 
     // Feathers at the tail let go and drift back (held still, mid-drift, when
@@ -79,12 +91,17 @@ const vertexShader = /* glsl */ `
     // it goes the more, and settle when it stops
     p += n * smoothstep(0.085, 0.0, length(perp) / uMesh.x) * uStroke * uHover * (0.004 + 0.024 * aSeed.w);
 
+    // Puffed up (a gesture): every feather a little off the body
+    p += n * uPuff * (0.003 + 0.012 * aSeed.w) * (1.0 - onPerch);
+
     // A click ruffles the feathers: one wave of lifted dots that starts under
     // the cursor, crosses the bird and settles (uRuffleT is seconds since the
-    // click; it never starts under reduced motion)
+    // click; it never starts under reduced motion). The bird's own shake uses
+    // the same wave, slower, from the middle of its body, and leaves the perch
+    // alone (uRuffleBody).
     vec3 fromClick = p - uRuffleO;
     float ruffleAt = uRuffleT - length(fromClick - dot(fromClick, uRuffleD) * uRuffleD) / uMesh.x * 0.6;
-    p += n * smoothstep(0.0, 0.07, ruffleAt) * exp(-max(ruffleAt, 0.0) * 4.2) * (0.006 + 0.03 * aSeed.w);
+    p += n * smoothstep(0.0, 0.07, ruffleAt) * exp(-max(ruffleAt, 0.0) * 4.2) * (0.006 + 0.03 * aSeed.w) * (1.0 - uRuffleBody * onPerch);
 
     // Assembly: particles fly in from a loose cloud
     float k = clamp(uAssembly * 1.6 - aSeed.z * 0.6, 0.0, 1.0);
@@ -156,13 +173,18 @@ const fragmentShader = /* glsl */ `
 `;
 
 // The occluder: the bird's own surface, drawn to the depth buffer only, so the
-// particles on its far side stay hidden. It moves its head with the particles.
+// particles on its far side stay hidden. It moves its head, and shivers, with
+// the particles.
 const occluderVertexShader = /* glsl */ `
   ${HEAD_GLSL}
   uniform float uAssembly, uScroll, uMotion;
+  uniform vec2 uPerchY;
   void main() {
     float w = headWeight(position);
-    vec3 p = headMove(position, w) - headTurn(normal, w) * 0.004; // sits just under the surface
+    // The file does not say which of this surface's corners are perch: whatever
+    // lies below the perch's top and is not tail counts
+    float onPerch = step(position.y, uPerchY.y + 0.012) * step(-0.12, position.x);
+    vec3 p = bodyMove(headMove(position, w), position, onPerch) - headTurn(normal, w) * 0.004; // sits just under the surface
     gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
     // No body while the bird is still a cloud, on the way in or on the way out
     if (uAssembly < 0.75 || uScroll * uMotion > 0.004) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -188,6 +210,9 @@ type CrowData = {
   headCentre: THREE.Vector3;
   beak: THREE.Vector3;
   perchY: THREE.Vector2;
+  bodyCentre: THREE.Vector3;
+  bodyAxis: THREE.Vector3;
+  feet: THREE.Vector3;
 };
 
 const HEADER_FLOATS = 18;
@@ -233,8 +258,35 @@ function parseCrow(buffer: ArrayBuffer): CrowData {
   const random = mulberry32(11);
   for (let i = 0; i < count * 4; i++) seed[i] = random();
 
+  // For the gestures, found from the points themselves: the middle of the body
+  // (kind 0), its long axis (the principal axis in the plane the bird is seen
+  // side-on in, pointing towards the head), and where the feet are (the lowest
+  // third of the legs layer, kind 4).
+  let n = 0, cx = 0, cy = 0, cz = 0, sxx = 0, sxy = 0, syy = 0;
+  for (let i = 0; i < count; i++) if (kind[i] === 0) { cx += pos[i * 3]; cy += pos[i * 3 + 1]; cz += pos[i * 3 + 2]; n++; }
+  cx /= n; cy /= n; cz /= n;
+  for (let i = 0; i < count; i++) if (kind[i] === 0) {
+    const x = pos[i * 3] - cx, y = pos[i * 3 + 1] - cy;
+    sxx += x * x; sxy += x * y; syy += y * y;
+  }
+  const axisAngle = 0.5 * Math.atan2(2 * sxy, sxx - syy);
+  const towardsHead = Math.sign(Math.cos(axisAngle) * f[4] + Math.sin(axisAngle) * f[5]) || 1;
+  const legYs: number[] = [];
+  for (let i = 0; i < count; i++) if (kind[i] === 4) legYs.push(pos[i * 3 + 1]);
+  legYs.sort((a, b) => a - b);
+  const feetBelow = legYs.length ? legYs[Math.floor(legYs.length * 0.3)] : -Infinity;
+  const feet = new THREE.Vector3();
+  let feetN = 0;
+  for (let i = 0; i < count; i++) if (kind[i] === 4 && pos[i * 3 + 1] <= feetBelow) {
+    feet.x += pos[i * 3]; feet.y += pos[i * 3 + 1]; feet.z += pos[i * 3 + 2]; feetN++;
+  }
+  if (feetN) feet.divideScalar(feetN); else feet.set(cx, f[17], cz);
+
   return {
     count, pos, nrm, tone, kind, seed, occPos, occIdx,
+    bodyCentre: new THREE.Vector3(cx, cy, cz),
+    bodyAxis: new THREE.Vector3(Math.cos(axisAngle) * towardsHead, Math.sin(axisAngle) * towardsHead, 0),
+    feet,
     width: f[2], height: f[3],
     spine: new THREE.Vector3(f[4], f[5], f[6]),
     pivot: new THREE.Vector3(f[7], f[8], f[9]),
@@ -301,6 +353,20 @@ const LEAN_FOLLOW = 1.6;
 const STROKE_FULL_SPEED = 2.2;
 const STROKE_RISE = 6;
 const STROKE_FALL = 2;
+
+// Gestures: every so often the bird does something of its own, slowly. Two
+// were kept of the seven tried on the prototype: puffing its feathers up, and
+// shaking them out. Moving the head (shake, tilt, look away) or the wings and
+// tail read as unnatural and were dropped; the scan has no wings of its own.
+const GESTURE_FIRST_S: [number, number] = [6, 10];
+const GESTURE_GAP_S: [number, number] = [8, 16];
+// Puff: feathers lift over `rise` seconds, hold, and are let down by `duration`
+const PUFF = { duration: 4, rise: 1.2, holdUntil: 2.2 };
+// Rouse: a shiver about the body's long axis and a ruffle wave from its middle
+// at under half the pace of a click's, with the feathers half puffed meanwhile
+const ROUSE = { duration: 2, shiver: THREE.MathUtils.degToRad(2.6), shiverHz: 4, wavePace: 0.45, puff: 0.5 };
+const between = ([a, b]: [number, number]) => a + Math.random() * (b - a);
+const pulse = (x: number) => (x <= 0 || x >= 1 ? 0 : Math.sin(Math.PI * x) ** 2);
 
 // ── Placement ───────────────────────────────────────────────────────────────
 const CAMERA_FOV = 17;
@@ -422,7 +488,13 @@ function CrowBird({ cellRef, scrollRef, isHoveringRef }: {
     uRuffleO:   { value: new THREE.Vector3() },
     uRuffleD:   { value: new THREE.Vector3(0, 0, -1) },
     uRuffleT:   { value: 99 },
+    uRuffleBody: { value: 0 },
     uStroke:    { value: 0 },
+    uPuff:      { value: 0 },
+    uShiver:    { value: 0 },
+    uBodyC:     { value: data.bodyCentre.clone() },
+    uBodyAxis:  { value: data.bodyAxis.clone() },
+    uFeet:      { value: data.feet.clone() },
     uTime:      { value: 0 },
     uScroll:    { value: 0 },
     uHover:     { value: 0 },
@@ -596,6 +668,8 @@ function CrowBird({ cellRef, scrollRef, isHoveringRef }: {
     swayAmp: 0, swayPhase: 0, swayYaw: 0,
     leanYaw: 0, leanPitch: 0,
   });
+  // The gesture in hand, if any; seconds until the next (set on the first frame); the pace of the ruffle wave
+  const gesture = useRef({ name: null as null | "puff" | "rouse", last: null as null | "puff" | "rouse", at: 0, next: -1, wavePace: 1 });
   // Whether a mouse is over the hero, as its own moves report it. The section's
   // enter and leave (isHoveringRef) say the same, but only once the cursor has
   // crossed the section's edge: one that was over the hero from the start could
@@ -785,14 +859,55 @@ function CrowBird({ cellRef, scrollRef, isHoveringRef }: {
     const stroke = hovering ? Math.min(1, speed / STROKE_FULL_SPEED) : 0;
     u.uStroke.value += (stroke - u.uStroke.value) * (1 - Math.exp(-dt * (stroke > u.uStroke.value ? STROKE_RISE : STROKE_FALL)));
 
+    // Gestures: one at a time, never while the bird is being turned, is still
+    // gathering, or the page is scrolling it apart (and never under reduced
+    // motion: this point is not reached then)
+    const gs = gesture.current;
+    let shiver = 0, puff = 0;
+    if (gs.next < 0) gs.next = between(GESTURE_FIRST_S);
+    if (gs.name === "puff") {
+      gs.at += dt;
+      if (gs.at >= PUFF.duration) gs.name = null;
+      else puff = THREE.MathUtils.smoothstep(gs.at, 0, PUFF.rise) - THREE.MathUtils.smoothstep(gs.at, PUFF.holdUntil, PUFF.duration);
+    } else if (gs.name === "rouse") {
+      gs.at += dt;
+      if (gs.at >= ROUSE.duration) gs.name = null;
+      else {
+        const swell = pulse(gs.at / ROUSE.duration);
+        shiver = ROUSE.shiver * Math.sin(2 * Math.PI * ROUSE.shiverHz * gs.at) * swell;
+        puff = ROUSE.puff * swell;
+      }
+    } else if (u.uAssembly.value >= 1 && !turning && u.uScroll.value < 0.002) {
+      gs.next -= dt;
+      if (gs.next <= 0) {
+        // the first is a toss-up, after that they take turns
+        gs.name = gs.last === "puff" ? "rouse" : gs.last === "rouse" ? "puff" : Math.random() < 0.5 ? "puff" : "rouse";
+        gs.last = gs.name;
+        gs.at = 0;
+        gs.next = between(GESTURE_GAP_S);
+        if (gs.name === "rouse") {
+          // its wave starts in the middle of the body and spreads along it
+          u.uRuffleO.value.copy(data.bodyCentre);
+          u.uRuffleD.value.set(0, 0, 1);
+          u.uRuffleT.value = 0;
+          u.uRuffleBody.value = 1;
+          gs.wavePace = ROUSE.wavePace;
+        }
+      }
+    }
+    u.uShiver.value = shiver;
+    u.uPuff.value = puff;
+
     // Ruffle: the wave starts on the ray the click was made on
     if (t.ruffle) {
       t.ruffle = false;
       u.uRuffleO.value.copy(u.uRayO.value);
       u.uRuffleD.value.copy(u.uRayD.value);
       u.uRuffleT.value = 0;
+      u.uRuffleBody.value = 0;
+      gs.wavePace = 1;
     } else {
-      u.uRuffleT.value += dt;
+      u.uRuffleT.value += dt * gs.wavePace;
     }
 
     // Lamp: the light leans towards the cursor, measured from the bird's centre
