@@ -8,9 +8,10 @@ import * as THREE from "three";
    A real 3D raven made of particles. The points and their normals come from a
    museum scan (CC0, see scripts/make_crow_points.py, which builds
    public/crow-3d.bin); the shader decides which of them are drawn, so the bird
-   shades itself again whenever it turns. It can be dragged round, its head
-   follows the cursor, the cursor is its lamp, a click ruffles its feathers,
-   and scrolling blows it apart exactly as the flat bird before it did. */
+   shades itself again whenever it turns. It can be dragged round, its body
+   and head follow the cursor, the cursor is its lamp, feathers lift where the
+   cursor strokes it, a click ruffles them, and scrolling blows it apart
+   exactly as the flat bird before it did. */
 
 /* ─── GLSL ───────────────────────────────────────────────────────────────── */
 
@@ -32,7 +33,7 @@ const HEAD_GLSL = /* glsl */ `
 
 const vertexShader = /* glsl */ `
   ${HEAD_GLSL}
-  uniform float uTime, uAssembly, uSize, uMotion, uHover, uKeep, uCloud, uScroll, uRuffleT;
+  uniform float uTime, uAssembly, uSize, uMotion, uHover, uKeep, uCloud, uScroll, uRuffleT, uStroke;
   uniform vec3 uLight, uRayO, uRayD, uHeadC, uBeak, uRuffleO, uRuffleD;
   uniform vec2 uMesh, uPerchY;
   attribute float aTone, aKind;
@@ -73,6 +74,10 @@ const vertexShader = /* glsl */ `
     vec3 perp = rel - dot(rel, uRayD) * uRayD;
     float push = smoothstep(0.022, 0.0, length(perp) / uMesh.x) * uHover;
     p += (normalize(perp + 1e-4) * 0.005 - uRayD * 0.0025) * push * uMesh.x;
+
+    // A cursor that moves strokes the feathers: they lift under it, the faster
+    // it goes the more, and settle when it stops
+    p += n * smoothstep(0.085, 0.0, length(perp) / uMesh.x) * uStroke * uHover * (0.004 + 0.024 * aSeed.w);
 
     // A click ruffles the feathers: one wave of lifted dots that starts under
     // the cursor, crosses the bird and settles (uRuffleT is seconds since the
@@ -284,6 +289,19 @@ const SWAY_WAIT_MS = 1500;
 const CLICK_MAX_PX = 6;
 const CLICK_MAX_MS = 400;
 
+// The whole bird turns a little towards the cursor, about wherever it was left:
+// the plainest sign that it has noticed. Unhurried (LEAN_FOLLOW is 1/s, so it
+// takes about a second to come round); a faster turn read as nervous.
+const LEAN_YAW = THREE.MathUtils.degToRad(14);
+const LEAN_PITCH = THREE.MathUtils.degToRad(7);
+const LEAN_FOLLOW = 1.6;
+
+// Feathers lift under a moving cursor: in full at this speed (screen heights a
+// second), rising and settling at these rates (1/s)
+const STROKE_FULL_SPEED = 2.2;
+const STROKE_RISE = 6;
+const STROKE_FALL = 2;
+
 // ── Placement ───────────────────────────────────────────────────────────────
 const CAMERA_FOV = 17;
 // Row layout: the bird's share of the hero's width, capped by a share of its
@@ -404,6 +422,7 @@ function CrowBird({ cellRef, scrollRef, isHoveringRef }: {
     uRuffleO:   { value: new THREE.Vector3() },
     uRuffleD:   { value: new THREE.Vector3(0, 0, -1) },
     uRuffleT:   { value: 99 },
+    uStroke:    { value: 0 },
     uTime:      { value: 0 },
     uScroll:    { value: 0 },
     uHover:     { value: 0 },
@@ -575,7 +594,13 @@ function CrowBird({ cellRef, scrollRef, isHoveringRef }: {
     dragging: false, lastX: 0, lastY: 0,
     downX: 0, downY: 0, downAt: 0, touchedAt: -1e9, ruffle: false,
     swayAmp: 0, swayPhase: 0, swayYaw: 0,
+    leanYaw: 0, leanPitch: 0,
   });
+  // Whether a mouse is over the hero, as its own moves report it. The section's
+  // enter and leave (isHoveringRef) say the same, but only once the cursor has
+  // crossed the section's edge: one that was over the hero from the start could
+  // move about with nothing reacting to it. Either is enough.
+  const mouseOver = useRef(false);
   useEffect(() => {
     const canvas = gl.domElement;
     const cell = cellRef.current;
@@ -587,7 +612,12 @@ function CrowBird({ cellRef, scrollRef, isHoveringRef }: {
         pointer.current.x = ((e.clientX - r.left) / r.width) * 2 - 1;
         pointer.current.y = -(((e.clientY - r.top) / r.height) * 2 - 1);
       }
+      // The canvas covers the hero, so a mouse inside it is a mouse over the hero
+      if (e.pointerType === "mouse") {
+        mouseOver.current = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+      }
     };
+    const onGone = () => { mouseOver.current = false; };
     const onMove = (e: PointerEvent) => {
       track(e);
       if (t.dragging) {
@@ -621,6 +651,7 @@ function CrowBird({ cellRef, scrollRef, isHoveringRef }: {
     window.addEventListener("pointermove", onMove, { passive: true });
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onUp);
+    document.documentElement.addEventListener("mouseleave", onGone); // the cursor has left the window
     if (cell) {
       cell.addEventListener("pointerdown", onDown);
       cell.style.cursor = "grab";
@@ -631,6 +662,7 @@ function CrowBird({ cellRef, scrollRef, isHoveringRef }: {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onUp);
+      document.documentElement.removeEventListener("mouseleave", onGone);
       if (cell) {
         cell.removeEventListener("pointerdown", onDown);
         cell.style.cursor = "";
@@ -653,6 +685,8 @@ function CrowBird({ cellRef, scrollRef, isHoveringRef }: {
     qFull: new THREE.Quaternion(),
     qRest: new THREE.Quaternion(),
     origin: new THREE.Vector3(),
+    centre: new THREE.Vector3(),
+    lastPointer: new THREE.Vector2(),
     lightGoal: new THREE.Vector3(),
   }), []);
 
@@ -663,6 +697,7 @@ function CrowBird({ cellRef, scrollRef, isHoveringRef }: {
     const u = uniforms;
     const s = scratch;
     const t = turn.current;
+    const over = isHoveringRef.current || mouseOver.current;
 
     const scrollGoal = isRowLayout
       ? scrollRef.current
@@ -695,8 +730,23 @@ function CrowBird({ cellRef, scrollRef, isHoveringRef }: {
     if (resting) t.swayPhase += (dt * Math.PI * 2) / SWAY_PERIOD;
     t.swayYaw = t.swayAmp * SWAY * Math.sin(t.swayPhase);
 
-    group.rotation.set(t.pitch, t.yaw + t.swayYaw, 0, "YXZ");
+    // Lean: towards the cursor, measured from the bird's own place on screen
+    // (as of the last frame). Not under reduced motion, and not without a
+    // cursor over the hero (so never on touch). While the bird is held, by a
+    // click or a drag, the lean stays as it is: folding it into the turn
+    // instead made every click leave the bird a few degrees further round.
+    const leaning = !reducedMotion.current && over;
+    if (!t.dragging) {
+      const leanX = leaning ? THREE.MathUtils.clamp((pointer.current.x - s.centre.x) * 1.1, -1, 1) : 0;
+      const leanY = leaning ? THREE.MathUtils.clamp((pointer.current.y - s.centre.y) * 1.1, -1, 1) : 0;
+      const leanStep = 1 - Math.exp(-dt * LEAN_FOLLOW);
+      t.leanYaw += (leanX * LEAN_YAW - t.leanYaw) * leanStep;
+      t.leanPitch += (-leanY * LEAN_PITCH - t.leanPitch) * leanStep;
+    }
+
+    group.rotation.set(t.pitch + t.leanPitch, t.yaw + t.swayYaw + t.leanYaw, 0, "YXZ");
     group.updateMatrixWorld();
+    s.centre.set(0, 0, 0).applyMatrix4(group.matrixWorld).project(state.camera);
 
     if (reducedMotion.current) {
       // static assembled state: only a drag or the scroll fade asks for frames
@@ -718,7 +768,7 @@ function CrowBird({ cellRef, scrollRef, isHoveringRef }: {
       u.uAssembly.value = Math.min(1, u.uAssembly.value + dt / ASSEMBLY_DURATION);
     }
 
-    const hovering = isHoveringRef.current && !t.dragging;
+    const hovering = over && !t.dragging;
     u.uHover.value += ((hovering ? 1 : 0) - u.uHover.value) * 0.1;
 
     // The cursor as a ray in the bird's own space, for the repel
@@ -727,6 +777,13 @@ function CrowBird({ cellRef, scrollRef, isHoveringRef }: {
     s.raycaster.setFromCamera(s.ndc, state.camera);
     u.uRayO.value.copy(s.raycaster.ray.origin).applyMatrix4(s.inverse);
     u.uRayD.value.copy(s.raycaster.ray.direction).transformDirection(s.inverse);
+
+    // Stroke: how fast the cursor is moving, in screen heights a second
+    const aspectNow = (state.camera as THREE.PerspectiveCamera).aspect;
+    const speed = Math.hypot((pointer.current.x - s.lastPointer.x) * aspectNow, pointer.current.y - s.lastPointer.y) / Math.max(dt, 1e-3);
+    s.lastPointer.set(pointer.current.x, pointer.current.y);
+    const stroke = hovering ? Math.min(1, speed / STROKE_FULL_SPEED) : 0;
+    u.uStroke.value += (stroke - u.uStroke.value) * (1 - Math.exp(-dt * (stroke > u.uStroke.value ? STROKE_RISE : STROKE_FALL)));
 
     // Ruffle: the wave starts on the ray the click was made on
     if (t.ruffle) {
@@ -741,7 +798,7 @@ function CrowBird({ cellRef, scrollRef, isHoveringRef }: {
     // Lamp: the light leans towards the cursor, measured from the bird's centre
     // on screen; with the cursor away it goes back to its resting place
     s.lightGoal.copy(LIGHT_REST);
-    if (isHoveringRef.current) {
+    if (over) {
       s.origin.set(0, 0, 0).applyMatrix4(group.matrixWorld).project(state.camera);
       const aspect = (state.camera as THREE.PerspectiveCamera).aspect;
       s.lightGoal
